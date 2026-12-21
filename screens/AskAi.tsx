@@ -26,7 +26,10 @@ export type AskAiProps = {
   questions: readonly AskQuestion[]
   /** Разделы данных. Чипы — только когда их больше одного. */
   sections?: readonly AskSection[]
-  /** Markdown приложения за период и разделы — тот же, что у его выгрузки. */
+  /**
+   * Markdown приложения за период и разделы — тот же, что у его выгрузки.
+   * Без `sections` список разделов пуст: приложение выгружает всё.
+   */
   markdown: (period: Period, sections: readonly string[]) => Promise<string>
   /** Чего приложение не знает — строкой в шапку данных (Я-50, п. 1). */
   unknown?: string
@@ -67,10 +70,14 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
   read.current = markdown
 
   // Данные — при смене периода или разделов; вопрос на них не влияет.
+  // Разделы есть, а сняты все — выгружать нечего, кнопки молчат (как в выгрузке markdown).
+  const none = sections.length > 0 && picked.length === 0
+
   useEffect(() => {
     let current = true
     setData(null)
     setError('')
+    if (none) return
     read.current(period, JSON.parse(pickedKey) as string[]).then(
       (text) => current && setData(text),
       (failure: unknown) => current && setError(describe(failure)),
@@ -79,7 +86,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
       current = false
     }
     // Разделы — ключом-строкой: новый массив с теми же разделами данных не меняет.
-  }, [period, pickedKey])
+  }, [period, pickedKey, none])
 
   const question = questionText(questions, chosen, own)
   const text =
@@ -213,11 +220,13 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
         <p className="muted">
           {text !== null
             ? `${sizeText(text)}.${text.length > TELEGRAM_LIMIT ? ' В Telegram такой текст уйдёт только файлом.' : ''}`
-            : data === null && !error
-              ? 'Собираю записи…'
-              : question === null
-                ? 'Напиши вопрос.'
-                : ''}
+            : none
+              ? 'Выбери хотя бы один раздел.'
+              : data === null && !error
+                ? 'Собираю записи…'
+                : question === null
+                  ? 'Напиши вопрос.'
+                  : ''}
         </p>
         <div className="row row--wrap">
           <button
