@@ -187,6 +187,13 @@ a {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* Рисунок в шапке вместо глифа — значок «Спросить ИИ» (Я-50): размером
+   с букву, тянется за размером шрифта `.gear`. */
+.gear__icon {
+  width: 1em;
+  height: 1em;
+}
+
 /* Точка на шестерёнке: очередь не ушла либо что-то сломалось.
    Стоит в потоке рядом с глифом — шестерёнка flex-строка, и
    позиционировать точку абсолютно не от чего. */
@@ -587,6 +594,34 @@ a.chart__col:focus-visible .chart__label {
   font: inherit;
   font-size: 16px;
   resize: vertical;
+}
+
+/* Чипы выбора: вопрос и период «Спросить ИИ» (Я-50), разделы выгрузки.
+   Были копией в стилях трёх приложений; свои правила приложения стоят
+   после каркаса и, где отличаются, берут верх. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.chip {
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chip--on {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 /* Сам промпт: виден целиком и выделяется руками, если буфер не дался. */
