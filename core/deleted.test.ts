@@ -126,6 +126,15 @@ describe('подпись', () => {
     expect(found.list[0]?.records[0]?.title).toBe('30 мин — Остров')
   })
 
+  it('приложения упала на давней записи — запасная, список цел', () => {
+    const rows = {
+      books: () => {
+        throw new TypeError('нет поля')
+      },
+    }
+    expect(list({ books: [kinds.book('b', 0, { ...gone, title: 'Остров' })] }, { rows }).list[0]?.records[0]?.title).toMatch(/^Остров/)
+  })
+
   it('запасная: название и день, один день, ничего', () => {
     const base = { id: 'x', updatedAt: at(0) }
     expect(plainTitle({ ...base, title: 'Остров\nсокровищ', date: '2026-12-20' } as never, 'книги')).toBe('Остров сокровищ, 20.12.2026')

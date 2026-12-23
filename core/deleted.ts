@@ -16,7 +16,7 @@ import type { StoreData } from './db.ts'
 import type { Base, StoreMap, StoreOf } from './model.ts'
 
 /**
- * Подпись удалённой записи по хранилищам — `src/registry.ts` приложения.
+ * Подпись удалённой записи по хранилищам — `src/deleted.ts` приложения.
  *
  * Функция — как назвать запись: «Операция 540 ₽, Пятёрочка, 23.12.2026».
  * Вернула null — именно эту показывать незачем (название уже занято живой).
@@ -136,7 +136,14 @@ export function deletions<R extends StoreMap>(
     const known = titles.get(each)
     if (known !== undefined) return known
     const row = rows[each.store as StoreOf<R>] as ((record: Base, data: StoreData<R>) => string | null) | undefined
-    const own = row ? row(each.record, data) : plainTitle(each.record, noteOf(each.store))
+    const plain = () => plainTitle(each.record, noteOf(each.store))
+    let own: string | null
+    try {
+      own = row ? row(each.record, data) : plain()
+    } catch {
+      // Давняя запись без ожидаемого поля: одна подпись не должна уронить «Настройки».
+      own = plain()
+    }
     const title = own === null ? null : clip(own)
     titles.set(each, title)
     return title
