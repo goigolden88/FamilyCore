@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { columnLayout, columnPath, MAX_COLUMN, niceStep } from './bars.ts'
+import { columnLayout, columnPath, MAX_COLUMN, niceStep, visibleLabels, withinEdges } from './bars.ts'
 
 describe('шаг делений — круглый', () => {
   it('1, 2 или 5 на степень десяти, в единицах', () => {
@@ -55,5 +55,37 @@ describe('контур столбца', () => {
   it('низкий столбец — скругление не выше самого столбца; пустой — ничего', () => {
     expect(columnPath({ x: 0, width: 10, top: 28, height: 2 })).toBe('M0,30V30Q0,28 2,28H8Q10,28 10,30V30Z')
     expect(columnPath({ x: 0, width: 10, top: 30, height: 0 })).toBe('')
+  })
+})
+
+describe('подписи под столбцами', () => {
+  const months = (slot: number, width = 20) =>
+    Array.from({ length: 12 }, (_, index) => ({ center: slot * (index + 0.5), width }))
+
+  it('помещаются — видны все', () => {
+    expect(visibleLabels(months(25)).size).toBe(12)
+  })
+
+  it('не помещаются — ровно через одну или две, последняя видна всегда', () => {
+    expect([...visibleLabels(months(16))]).toEqual([1, 3, 5, 7, 9, 11])
+    expect([...visibleLabels(months(9))]).toEqual([2, 5, 8, 11])
+    expect([...visibleLabels(months(1))]).toEqual([11])
+  })
+
+  it('пустые подписи шага не сбивают: подписаны не все столбцы', () => {
+    const days = Array.from({ length: 30 }, (_, index) => ({ center: 8 * index, width: index % 5 === 0 ? 14 : 0 }))
+    expect([...visibleLabels(days)]).toEqual([0, 5, 10, 15, 20, 25])
+  })
+
+  it('подписей нет — нечего и показывать', () => {
+    expect(visibleLabels([]).size).toBe(0)
+  })
+})
+
+describe('значение наибольшего столбца', () => {
+  it('над столбцом, а у краёв — прижато к ним', () => {
+    expect(withinEdges(150, 80, 70, 300)).toBe(150)
+    expect(withinEdges(75, 80, 70, 300)).toBe(110)
+    expect(withinEdges(280, 80, 70, 300)).toBe(260)
   })
 })

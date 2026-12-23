@@ -69,9 +69,11 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
 
+  // Не прочитались — база не открылась: ошибку показывает строка состояния,
+  // а сменилось состояние — повтор прошёл, читаем снова.
   useEffect(() => {
-    void readConfig().then(setConfig)
-  }, [])
+    if (config === null) void readConfig().then(setConfig, () => {})
+  }, [config, status.state])
 
   /**
    * Очередь записей настроек.
@@ -86,6 +88,8 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
 
   const patch = useCallback((change: Partial<SyncConfig>): Promise<void> => {
     writes.current = writes.current
+      // Одна неудавшаяся запись не запирает очередь для следующих.
+      .catch(() => {})
       .then(() => saveConfig(change))
       .then(() => readConfig())
       .then((saved) => {
@@ -103,7 +107,7 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
   if (!config) {
     return (
       <Fold id="settings:sync" title="Синхронизация" summary={summaryOf(status, config)} folded>
-        <p className="muted">Читаю настройки…</p>
+        {status.state === 'error' ? <StatusLine /> : <p className="muted">Читаю настройки…</p>}
       </Fold>
     )
   }
@@ -198,7 +202,7 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
 
           <TokenField config={config} onSave={(token) => patch({ token })} />
 
-          <div className="row">
+          <div className="row row--wrap">
             <button type="button" className="btn" onClick={() => void check()} disabled={busy}>
               Проверить доступ
             </button>
@@ -304,7 +308,7 @@ function TokenField({
     return (
       <div className="field">
         Токен доступа
-        <div className="row">
+        <div className="row row--wrap">
           <span className="muted">Сохранён</span>
           <button type="button" className="btn" onClick={() => setEditing(true)}>
             Заменить
