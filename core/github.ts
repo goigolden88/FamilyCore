@@ -30,6 +30,22 @@ const API = 'https://api.github.com'
  */
 const EXPIRY_HEADER = 'github-authentication-token-expiration'
 
+/**
+ * Для ответов, которым нельзя устареть: голова ветки и сведения о репозитории.
+ *
+ * GitHub разрешает браузеру держать их минуту (`Cache-Control: private,
+ * max-age=60`), и всю эту минуту после своей же отправки браузер отдавал
+ * прежнюю голову: коммит строился на старом родителе, GitHub отказывал, и
+ * запись ждала — «другое устройство отправляло», хотя устройство одно.
+ *
+ * `no-store`, а не `no-cache` (сверка по ETag): `Last-Modified` у головы ветки
+ * GitHub ставит не по ней — после отправки он прежний, и сверка держалась бы
+ * на одном ETag. Цена — один запрос из 5000 в час за проход.
+ *
+ * Деревья и файлы — как обычно: адрес из отпечатка, содержимое не меняется.
+ */
+const FRESH: RequestInit = { cache: 'no-store' }
+
 /** Файл в дереве. Обычный блоб, ничего исполняемого. */
 const BLOB_MODE = '100644'
 
@@ -252,7 +268,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
         private: boolean
         default_branch: string
         permissions?: { push?: boolean }
-      }>('')
+      }>('', FRESH)
       return {
         fullName: raw.full_name,
         private: raw.private,
@@ -275,6 +291,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
       try {
         const raw = await call<{ object: { sha: string } }>(
           `/git/ref/heads/${encodeURIComponent(repo.branch)}`,
+          FRESH,
         )
         return raw.object.sha
       } catch (error) {

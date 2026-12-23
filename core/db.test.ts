@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { shelf, shelfConfig, type Session, type Shelf } from '../testing/shelf.ts'
 import { createDb } from './db.ts'
 import { checkConfig, LOCAL_STORES } from './model.ts'
@@ -126,6 +126,48 @@ describe('parseSnapshot', () => {
   })
 })
 
+describe('копия другого приложения — Я-52', () => {
+  const rows = [{ id: 'i1', updatedAt: T1, name: 'Каши' }]
+
+  it('в своей копии стоит имя приложения', async () => {
+    const own = await db.exportAll()
+    expect(own.app).toBe('polka')
+    expect(db.parseSnapshot(JSON.stringify(own)).app).toBe('polka')
+  })
+
+  it('копия с чужим именем отвергается, даже если хранилища зовутся так же', () => {
+    expect(() => db.parseSnapshot(snapshot({ app: 'kuhnya' }))).toThrow(
+      /копия другого приложения \(kuhnya\).*«Полка»/,
+    )
+  })
+
+  it('давняя копия без имени, своя — принимается, в том числе без позднейших хранилищ', () => {
+    expect(db.parseSnapshot(snapshot()).data.shelves).toHaveLength(1)
+    expect(db.parseSnapshot(snapshot({ data: { shelves: rows, books: [] } })).data.shelves).toHaveLength(1)
+  })
+
+  it('давняя копия с незнакомым хранилищем — чужая, даже если оно пустое', () => {
+    expect(() => db.parseSnapshot(snapshot({ data: { shelves: rows, dishes: rows } }))).toThrow(
+      /другого приложения.*«Полка».*dishes/,
+    )
+    expect(() => db.parseSnapshot(snapshot({ data: { shelves: rows, dishes: [] } }))).toThrow(/dishes/)
+  })
+
+  it('давняя копия новее здешней схемы с незнакомым хранилищем — может быть и своей: сказано про обновление', () => {
+    const text = snapshot({ schemaVersion: SCHEMA_VERSION + 1, data: { shelves: rows, lists: rows } })
+    expect(() => db.parseSnapshot(text)).toThrow(/обновите/i)
+  })
+
+  it('своя копия с именем из более новой версии разбирается, а отвергает её проверка версии', async () => {
+    const text = snapshot({ app: 'polka', schemaVersion: SCHEMA_VERSION + 1, data: { shelves: rows, lists: rows } })
+    await expect(db.importAll(db.parseSnapshot(text))).rejects.toThrow(/Обновите приложение/)
+  })
+
+  it('не имя в поле app — как давняя копия', () => {
+    expect(db.parseSnapshot(snapshot({ app: null })).data.shelves).toHaveLength(1)
+  })
+})
+
 describe('checkSnapshotVersion', () => {
   const noop = () => {}
   const additive: Migration = {
@@ -198,6 +240,13 @@ describe('запись и происхождение', () => {
 
     expect(await db.count('shelves')).toBe(3)
     expect(await db.listDirty()).toHaveLength(3)
+  })
+
+  it('пачка со сломанной записью не пишется наполовину', async () => {
+    const broken = item('i2', { name: (() => 1) as never })
+    await expect(db.putMany('shelves', [item('i1'), broken])).rejects.toThrow()
+    expect(await db.getAll('shelves')).toEqual([])
+    expect(await db.listDirty()).toEqual([])
   })
 
   it('пустая пачка не пишет ничего', async () => {
@@ -379,8 +428,82 @@ describe('слияние по updatedAt', () => {
     expect(await db.listDirty()).toHaveLength(1)
   })
 
+  it('правка в миг слияния не теряется: слияние решает и пишет одной транзакцией', async () => {
+    await db.putRemote('shelves', [item('i1', { name: 'Было', updatedAt: T1 })])
+
+    // Слияние начато первым и уже прочитало прежнюю запись, правка — следом.
+    const merging = db.merge('shelves', [item('i1', { name: 'Чужое', updatedAt: T2 })], 'remote')
+    const editing = db.put('shelves', item('i1', { name: 'Моё' }))
+    await Promise.all([merging, editing])
+
+    expect((await db.get('shelves', 'i1'))?.name).toBe('Моё')
+  })
+
+  it('одна запись в пачке дважды — остаётся поздняя, в каком порядке ни пришли', async () => {
+    const early = item('i1', { name: 'Ранняя', updatedAt: T1 })
+    const late = item('i1', { name: 'Поздняя', updatedAt: T2 })
+    await db.merge('shelves', [late, early], 'remote')
+    expect((await db.get('shelves', 'i1'))?.name).toBe('Поздняя')
+  })
+
+  it('слияние, которое ничего не применило, молчит', async () => {
+    await db.put('shelves', item('i1'))
+    const seen: unknown[] = []
+    const off = db.onChange((event) => seen.push(event))
+    expect(await db.merge('shelves', [item('i1', { updatedAt: T1 })], 'remote')).toBe(0)
+    off()
+    expect(seen).toEqual([])
+  })
+
   it('пустой список не трогает базу', async () => {
     expect(await db.merge('shelves', [], 'remote')).toBe(0)
+  })
+})
+
+describe('часы другого устройства впереди', () => {
+  const NOW = '2026-12-23T12:00:00.000Z'
+  const AHEAD = '2026-12-23T14:00:00.000Z'
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(NOW) })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('правка поверх записи «из будущего» новее её — и в слиянии не отменяется', async () => {
+    const theirs = item('i1', { name: 'Опечтка', updatedAt: AHEAD })
+    await db.putRemote('shelves', [theirs])
+
+    const saved = await db.put('shelves', { ...theirs, name: 'Исправлено' })
+    expect(saved.updatedAt).toBe('2026-12-23T14:00:00.001Z')
+    expect((await db.listDirty()).map((ref) => ref.at)).toEqual([saved.updatedAt])
+
+    expect(await db.merge('shelves', [theirs], 'remote')).toBe(0)
+    expect((await db.get('shelves', 'i1'))?.name).toBe('Исправлено')
+  })
+
+  it('удаление записи «из будущего» — тоже', async () => {
+    const theirs = item('i1', { updatedAt: AHEAD })
+    await db.putRemote('shelves', [theirs])
+    await db.remove('shelves', 'i1')
+    await db.merge('shelves', [theirs], 'remote')
+    expect(await db.get('shelves', 'i1')).toMatchObject({ deleted: true })
+  })
+
+  it('верные часы — время правки как было: сейчас, у новой записи и у прежней', async () => {
+    await db.putRemote('shelves', [item('i1', { updatedAt: T1 })])
+    const saved = await db.putMany('shelves', [item('i1'), item('i2', { updatedAt: AHEAD })])
+    // Время, вписанное в саму запись, не в счёт: сверяются с тем, что в базе.
+    expect(saved.map((record) => record.updatedAt)).toEqual([NOW, NOW])
+  })
+
+  it('две правки в одну миллисекунду — вторая новее, и её пометка отправкой первой не снимается', async () => {
+    await db.put('shelves', item('i1', { name: 'Раз' }))
+    const sending = await db.listDirty()
+    await db.put('shelves', item('i1', { name: 'Два' }))
+    await db.clearDirty(sending)
+    expect((await db.listDirty()).map((ref) => ref.id)).toEqual(['i1'])
   })
 })
 

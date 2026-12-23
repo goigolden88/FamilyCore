@@ -562,6 +562,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   /** Последняя ошибка среза, уже сказанная журналу. */
   let lastSummaryError: string | null = null
 
+  /** Последняя ошибка самой базы, уже сказанная журналу. */
+  let lastBaseError: string | null = null
+
   /** Идущий проход. Второй вызов подхватывает первый, а не запускает второй. */
   let running: Promise<SyncResult | null> | null = null
 
@@ -576,68 +579,85 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   async function syncNow(): Promise<SyncResult | null> {
     if (running) return running
 
-    running = (async () => {
-      const current = await readConfig()
-      if (!configured(current)) {
-        await refreshStatus()
-        // Отпустить проход и здесь: `finally` ниже эту ветку не накрывает.
-        // Без этой строки первый вызов при выключенной синхронизации — а он
-        // случается на старте — занимал `running` навсегда, и включённая
-        // потом синхронизация отвечала «не заполнены» до перезапуска
-        // приложения. Поймал прогон «Делу Время»; в «Дневниках» так же.
+    // Отпустить проход — на любом выходе: настройки не заполнены, проход упал,
+    // база не открылась. Занятый навсегда `running` — это мёртвая
+    // синхронизация до перезапуска приложения, и так уже было дважды.
+    running = passNow()
+      .catch(baseFailed)
+      .finally(() => {
         running = null
-        return null
-      }
-
-      publish({ state: 'syncing', error: '', badToken: false })
-      try {
-        const api = client(current)
-        const result = await runSync(api, realPorts())
-        // В журнал ошибок устройства (`listenErrors`), а не в состояние
-        // синхронизации: данные уехали, красная точка соврала бы. Одна и та же
-        // ошибка — один раз: иначе каждый проход вытеснял бы из журнала остальные.
-        if (result.summaryError && result.summaryError !== lastSummaryError) {
-          reportError(new Error(`Срез итогов не положен: ${result.summaryError}`))
-        }
-        lastSummaryError = result.summaryError
-
-        // Срок жизни токена приезжает заголовком ответа. Не приехал — значит
-        // браузеру его читать не разрешили; тогда дата остаётся той, что
-        // вписана руками в настройках. Тот же — не переписываем общую базу.
-        const expiry = api.tokenExpiry()
-        if (expiry && expiry !== current.tokenExpires) await saveConfig({ tokenExpires: expiry })
-
-        publish({ state: 'idle', error: '', badToken: false, deferred: false })
-        await refreshStatus()
-        return result
-      } catch (error) {
-        // Проигранная до конца гонка — не поломка: очередь цела, соседняя
-        // отправка только что прошла. Архитектура обещает «откладываем», а не
-        // красную точку (Р-62 «Дневников»). Второй раз подряд — уже повод показать:
-        // вечные молчаливые повторы спрятали бы настоящую поломку.
-        const race = error instanceof GitHubError && error.conflict
-        if (race && !status.deferred) {
-          publish({ state: 'idle', error: '', badToken: false, deferred: true })
-          await refreshStatus()
-          later(RETRY_MS)
-          return null
-        }
-
-        const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
-        publish({
-          state: 'error',
-          error: text,
-          badToken: error instanceof GitHubError && error.badToken,
-          deferred: false,
-        })
-        await refreshStatus()
-        return null
-      } finally {
-        running = null
-      }
-    })()
+      })
 
     return running
+  }
+
+  /**
+   * Не прочиталась своя база или общая — занята другой вкладкой на обновлении
+   * схемы, например. До сети дело не дошло, базу больше не трогаем: состояние —
+   * с тем, что известно. Помеха чаще всего уходит сама, поэтому повтор.
+   */
+  function baseFailed(error: unknown): null {
+    const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
+    publish({ state: 'error', error: text, badToken: false, deferred: false })
+    later(RETRY_MS)
+    // В журнал — один раз, а не каждым повтором.
+    if (text !== lastBaseError) reportError(error)
+    lastBaseError = text
+    return null
+  }
+
+  async function passNow(): Promise<SyncResult | null> {
+    const current = await readConfig()
+    lastBaseError = null
+    if (!configured(current)) {
+      await refreshStatus()
+      return null
+    }
+
+    publish({ state: 'syncing', error: '', badToken: false })
+    try {
+      const api = client(current)
+      const result = await runSync(api, realPorts())
+      // В журнал ошибок устройства (`listenErrors`), а не в состояние
+      // синхронизации: данные уехали, красная точка соврала бы. Одна и та же
+      // ошибка — один раз: иначе каждый проход вытеснял бы из журнала остальные.
+      if (result.summaryError && result.summaryError !== lastSummaryError) {
+        reportError(new Error(`Срез итогов не положен: ${result.summaryError}`))
+      }
+      lastSummaryError = result.summaryError
+
+      // Срок жизни токена приезжает заголовком ответа. Не приехал — значит
+      // браузеру его читать не разрешили; тогда дата остаётся той, что
+      // вписана руками в настройках. Тот же — не переписываем общую базу.
+      const expiry = api.tokenExpiry()
+      if (expiry && expiry !== current.tokenExpires) await saveConfig({ tokenExpires: expiry })
+
+      publish({ state: 'idle', error: '', badToken: false, deferred: false })
+      await refreshStatus()
+      return result
+    } catch (error) {
+      // Проигранная до конца гонка — не поломка: очередь цела, соседняя
+      // отправка только что прошла. Архитектура обещает «откладываем», а не
+      // красную точку (Р-62 «Дневников»). Второй раз подряд — уже повод показать:
+      // вечные молчаливые повторы спрятали бы настоящую поломку.
+      const race = error instanceof GitHubError && error.conflict
+      if (race && !status.deferred) {
+        publish({ state: 'idle', error: '', badToken: false, deferred: true })
+        await refreshStatus()
+        later(RETRY_MS)
+        return null
+      }
+
+      const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
+      publish({
+        state: 'error',
+        error: text,
+        badToken: error instanceof GitHubError && error.badToken,
+        deferred: false,
+      })
+      await refreshStatus()
+      return null
+    }
   }
 
   // ─── Когда запускать ─────────────────────────────────────────────────────

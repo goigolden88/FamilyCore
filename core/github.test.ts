@@ -10,7 +10,13 @@ type Reply = {
   headers?: Record<string, string>
 }
 
-type Call = { url: string; method: string; body: unknown; headers: Record<string, string> }
+type Call = {
+  url: string
+  method: string
+  body: unknown
+  headers: Record<string, string>
+  cache: RequestCache | undefined
+}
 
 /**
  * Подставной `fetch`: отвечает по совпадению куска адреса и записывает,
@@ -30,6 +36,7 @@ function stub(replies: Record<string, Reply | Reply[]>) {
       method: init.method ?? 'GET',
       body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
       headers,
+      cache: init.cache,
     })
 
     const key = [...queues.keys()].find((pattern) => url.includes(pattern))
@@ -326,5 +333,23 @@ describe('отправка', () => {
     await api.moveBranch('commit1', { create: true })
     expect(calls[0]?.method).toBe('POST')
     expect(calls[0]?.body).toEqual({ ref: 'refs/heads/main', sha: 'commit1' })
+  })
+})
+
+describe('кеш браузера', () => {
+  // GitHub отдаёт `Cache-Control: private, max-age=60`: голова из кеша браузера —
+  // это чужой родитель у коммита и отказ 422 единственному устройству.
+  it('голова ветки и сведения о репозитории мимо кеша, содержимое по отпечатку — как обычно', async () => {
+    const { api, calls } = client({
+      '/git/ref/heads/main': { body: { object: { sha: 'c1' } } },
+      '/git/trees/': { body: { tree: [] } },
+      '/git/blobs/': { body: { content: toBase64('[]'), encoding: 'base64' } },
+      'polka-data': { body: { full_name: 'a/b', private: true, default_branch: 'main' } },
+    })
+    await api.head()
+    await api.info()
+    await api.tree('c1')
+    await api.blob('b1')
+    expect(calls.map((call) => call.cache)).toEqual(['no-store', 'no-store', undefined, undefined])
   })
 })

@@ -462,8 +462,11 @@ a.chart__col:focus-visible .chart__label {
    а не текстом: текст кнопки остаётся ровно названием блока. */
 .fold__head {
   display: flex;
+  /* Длинный итог — «токен истекает через 12 дней» — уходит строкой ниже,
+     а не за край узкого телефона. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  column-gap: 6px;
   margin: 0 0 4px;
 }
 
@@ -471,6 +474,7 @@ a.chart__col:focus-visible .chart__label {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   min-height: 44px;
   padding: 0;
   border: 0;
@@ -478,6 +482,7 @@ a.chart__col:focus-visible .chart__label {
   color: inherit;
   font: inherit;
   letter-spacing: inherit;
+  text-align: left;
   text-transform: inherit;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -494,6 +499,8 @@ a.chart__col:focus-visible .chart__label {
 }
 
 .fold__summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-transform: none;
   letter-spacing: 0;
   font-weight: 400;

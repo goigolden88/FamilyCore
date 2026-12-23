@@ -27,7 +27,7 @@
  * базу один раз, в `src/app/core.ts`, и дальше ходит к ней только так.
  */
 
-import { nowIso, today } from './dates.ts'
+import { nowIso, stampAfter, today } from './dates.ts'
 import { demoDbName, isDemo } from './demo.ts'
 import { checkConfig } from './model.ts'
 import type { AppConfig, Base, Migration, StoreMap, StoreOf } from './model.ts'
@@ -53,6 +53,8 @@ export type DirtyRef<R extends StoreMap = StoreMap> = {
 export type StoreData<R extends StoreMap> = { [S in StoreOf<R>]: R[S][] }
 
 export type Snapshot<R extends StoreMap = StoreMap> = {
+  /** Чья копия — `dbName` приложения (Я-52). В копиях до 23.12.2026 поля нет. */
+  app?: string
   schemaVersion: number
   exportedAt: string
   data: StoreData<R>
@@ -647,35 +649,69 @@ export function createDb<R extends StoreMap>(
   // ─── Запись ──────────────────────────────────────────────────────────────
 
   /**
-   * Общий путь записи. Разница между происхождениями ровно в двух флагах,
-   * и держать её в одном месте надёжнее, чем в трёх похожих функциях.
+   * Общий путь записи. Разница между происхождениями — во флагах, и держать
+   * её в одном месте надёжнее, чем в трёх похожих функциях.
+   *
+   * То, что уже лежит в базе, читается **той же транзакцией**, что и пишет:
+   * правке оно нужно для времени (`stampAfter`), слиянию (`newerOnly`) — чтобы
+   * решить, чья версия новее. Между чтением и записью двумя транзакциями
+   * успевала проскочить правка человека — и терялась.
+   *
+   * Возвращает записанное; пачка пишется целиком или никак.
    */
   async function write<S extends S_>(
     store: S,
     records: readonly R[S][],
     origin: Origin,
+    newerOnly = false,
   ): Promise<R[S][]> {
     if (records.length === 0) return []
 
     const touch = origin === 'local'
     const markDirty = origin !== 'remote'
-    const at = nowIso()
-
-    const saved = records.map((record) => (touch ? ({ ...record, updatedAt: at } as R[S]) : record))
+    // Одно на пачку: записи, внесённые разом, и правлены в одно время.
+    const now = nowIso()
 
     const database = await open()
     const stores = markDirty ? [store, 'dirty'] : [store]
     const tx = database.transaction(stores, 'readwrite')
+    const done = finished(tx)
+    // Упавшая работа отменяет транзакцию — ошибка уйдёт от неё, не отсюда.
+    done.catch(() => {})
     const target = tx.objectStore(store)
     const dirty = markDirty ? tx.objectStore('dirty') : null
 
-    for (const record of saved) {
-      target.put(record)
-      dirty?.put({ store, id: record.id, at: record.updatedAt } satisfies DirtyRef<R>)
+    const saved: R[S][] = []
+    try {
+      /** Время лежащей версии по id. Обновляется по ходу: запись бывает в пачке дважды. */
+      const stamps = new Map<string, string>()
+      if (touch || newerOnly) {
+        const present = await Promise.all(
+          records.map((record) => req<R[S] | undefined>(target.get(record.id))),
+        )
+        for (const record of present) if (record) stamps.set(record.id, record.updatedAt)
+      }
+
+      for (const record of records) {
+        const was = stamps.get(record.id)
+        if (newerOnly && was !== undefined && record.updatedAt <= was) continue
+        const next = touch ? ({ ...record, updatedAt: stampAfter(was, now) } as R[S]) : record
+        target.put(next)
+        dirty?.put({ store, id: next.id, at: next.updatedAt } satisfies DirtyRef<R>)
+        stamps.set(next.id, next.updatedAt)
+        saved.push(next)
+      }
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // Уже отменена сама.
+      }
+      throw error
     }
 
-    await finished(tx)
-    announce({ store, origin, count: saved.length })
+    await done
+    if (saved.length > 0) announce({ store, origin, count: saved.length })
     return saved
   }
 
@@ -713,7 +749,8 @@ export function createDb<R extends StoreMap>(
   /**
    * Слияние по правилу Р-07 «Дневников»: по `id` побеждает версия с более поздним
    * `updatedAt`. Сравнение по отдельной записи, а не по файлу целиком —
-   * иначе запись с телефона затирает запись с компа.
+   * иначе запись с телефона затирает запись с компа. Сравнивает `write` —
+   * той же транзакцией, что пишет.
    *
    * Возвращает, сколько записей действительно применилось.
    */
@@ -722,19 +759,7 @@ export function createDb<R extends StoreMap>(
     incoming: readonly R[S][],
     origin: Exclude<Origin, 'local'>,
   ): Promise<number> {
-    if (incoming.length === 0) return 0
-
-    const local = new Map(
-      (await getAll(store, { includeDeleted: true })).map((record) => [record.id, record]),
-    )
-
-    const winners = incoming.filter((record) => {
-      const current = local.get(record.id)
-      return !current || record.updatedAt > current.updatedAt
-    })
-
-    await write(store, winners, origin)
-    return winners.length
+    return (await write(store, incoming, origin, true)).length
   }
 
   // ─── Очередь изменений ───────────────────────────────────────────────────
@@ -808,6 +833,36 @@ export function createDb<R extends StoreMap>(
   // ─── Перенос файлом ──────────────────────────────────────────────────────
 
   /**
+   * Своя ли это копия (Я-52). Чужая влилась бы молча: `categories` есть
+   * у четырёх приложений семьи, а хранилища без пары просто пропускались.
+   *
+   * Имя в файле есть — решает оно. Нет — копия давняя, и решают хранилища:
+   * `exportAll` всегда пишет все, даже пустые, а убирать хранилище нельзя, —
+   * значит в давней своей копии нет ни одного незнакомого. Меньше, чем
+   * здесь, — можно: копия старше позднейшего хранилища.
+   */
+  function checkOwner(app: unknown, version: number, stores: readonly string[]): void {
+    if (typeof app === 'string') {
+      if (app === config.dbName) return
+      throw new Error(
+        `Это копия другого приложения (${app}), а здесь — «${config.name}». Ничего не загружено.`,
+      )
+    }
+
+    const known = new Set<string>(SYNCED)
+    const strange = stores.filter((store) => !known.has(store))
+    if (strange.length === 0) return
+    const names = strange.slice(0, 3).join(', ') + (strange.length > 3 ? '…' : '')
+    throw new Error(
+      version > config.schemaVersion
+        ? `Файл не от этой версии «${config.name}»: в нём незнакомое (${names}). Если копия его — ` +
+          'обновите приложение, если другого приложения — откройте её там. Ничего не загружено.'
+        : `Это копия другого приложения, а здесь — «${config.name}»: таких данных у него нет (${names}). ` +
+          'Ничего не загружено.',
+    )
+  }
+
+  /**
    * Разбор файла слепка.
    *
    * Единственное место, где в базу может заехать что угодно: файл приходит
@@ -836,6 +891,7 @@ export function createDb<R extends StoreMap>(
     }
 
     const source = raw.data as Record<string, unknown>
+    checkOwner(raw.app, raw.schemaVersion, Object.keys(source))
     const data = {} as StoreData<R>
 
     for (const store of SYNCED) {
@@ -859,6 +915,7 @@ export function createDb<R extends StoreMap>(
     }
 
     return {
+      app: config.dbName,
       schemaVersion: raw.schemaVersion,
       exportedAt: typeof raw.exportedAt === 'string' ? raw.exportedAt : nowIso(),
       data,
@@ -878,7 +935,7 @@ export function createDb<R extends StoreMap>(
       Object.assign(data, { [store]: await getAll(store, { includeDeleted: true }) })
     }
 
-    return { schemaVersion: config.schemaVersion, exportedAt: nowIso(), data }
+    return { app: config.dbName, schemaVersion: config.schemaVersion, exportedAt: nowIso(), data }
   }
 
   /**

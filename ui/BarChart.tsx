@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { columnLayout, columnPath, type ColumnBox } from './bars.ts'
+import { columnLayout, columnPath, visibleLabels, withinEdges, type ColumnBox } from './bars.ts'
 
 /**
  * График столбцами — свой SVG, без библиотек (Р-57 «Делу Время»). Про данные ничего не
@@ -21,23 +21,52 @@ export type BarItem = {
   muted?: boolean
 }
 
-/** Поля под подписи: сверху — значение наибольшего, слева — деления, снизу — подписи. */
+/**
+ * Поля под подписи: сверху — значение наибольшего, слева — деления, снизу —
+ * подписи. Левое — наименьшее: оно растёт под самую длинную подпись делений.
+ */
 const MARGIN = { top: 18, bottom: 22, left: 40, right: 4 }
 
-/** Ширина контейнера: SVG рисуется в пикселях, чтобы шрифт не рос с экраном. */
+/** Просвет между подписью деления и сеткой. */
+const TICK_GAP = 6
+
+/** Шрифты подписей — как у `.chart__grid text` и `.chart__value` каркаса. */
+const LABEL_FONT = '11px'
+const VALUE_FONT = '600 12px'
+
+let canvas: CanvasRenderingContext2D | null | undefined
+
+/**
+ * Ширина надписи в пикселях. Меряется холстом, а не числом знаков: у «150 000,00 ₽»
+ * и «июн» знаки разной ширины, и у шрифта каждого устройства — своей.
+ */
+function textWidth(text: string, font: string, family: string): number {
+  canvas ??= document.createElement('canvas').getContext('2d')
+  if (!canvas) return text.length * 7
+  canvas.font = `${font} ${family}`
+  // У подписей цифры одной ширины (`tabular-nums`), а холст этого не умеет: меряем нулями.
+  return Math.ceil(canvas.measureText(text.replace(/\d/g, '0')).width)
+}
+
+/**
+ * Ширина контейнера: SVG рисуется в пикселях, чтобы шрифт не рос с экраном.
+ * С ней — семейство шрифта контейнера, для замера подписей.
+ */
 function useWidth() {
   const ref = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
+  const [family, setFamily] = useState('sans-serif')
   useEffect(() => {
     const node = ref.current
     if (!node) return
+    setFamily(getComputedStyle(node).fontFamily)
     const measure = () => setWidth(Math.floor(node.getBoundingClientRect().width))
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
   }, [])
-  return { ref, width }
+  return { ref, width, family }
 }
 
 /** Индекс наибольшего положительного значения; нет такого — −1. */
@@ -68,10 +97,23 @@ export function BarChart({
   /** Единица делений: шаг кратен ей. */
   unit?: number
 }) {
-  const { ref, width } = useWidth()
-  const box: ColumnBox = { width, height, ...MARGIN }
-  const layout = width > 0 ? columnLayout(items.map((item) => item.value), box, { ticks, unit }) : null
+  const { ref, width, family } = useWidth()
+  const values = items.map((item) => item.value)
+  // Деления от левого поля не зависят: сначала они, потом поле под самую
+  // длинную подпись, потом раскладка. С полем 40 «150 000,00 ₽» обрезалось.
+  const probe = columnLayout(values, { width, height, ...MARGIN }, { ticks, unit })
+  const longest = Math.max(0, ...probe.ticks.map((tick) => textWidth(tickText(tick.value), LABEL_FONT, family)))
+  // Два пикселя — запас: с `tabular-nums` шире не только цифры.
+  const left = Math.max(MARGIN.left, longest + TICK_GAP + 2)
+  const box: ColumnBox = { width, height, ...MARGIN, left }
+  const layout = width > 0 ? columnLayout(values, box, { ticks, unit }) : null
   const peak = peakOf(items)
+  const labelled = visibleLabels(
+    (layout?.columns ?? []).map((column) => ({
+      center: column.x + column.width / 2,
+      width: textWidth(items[column.index]?.label ?? '', LABEL_FONT, family),
+    })),
+  )
 
   return (
     <div ref={ref} className="chart">
@@ -79,8 +121,8 @@ export function BarChart({
         <svg className="chart__svg" width={width} height={height} role="img" aria-label={label}>
           {layout.ticks.map((tick) => (
             <g key={tick.value} className="chart__grid">
-              <line x1={MARGIN.left} x2={width - MARGIN.right} y1={tick.y} y2={tick.y} />
-              <text x={MARGIN.left - 6} y={tick.y} textAnchor="end" dominantBaseline="middle">
+              <line x1={left} x2={width - MARGIN.right} y1={tick.y} y2={tick.y} />
+              <text x={left - TICK_GAP} y={tick.y} textAnchor="end" dominantBaseline="middle">
                 {tickText(tick.value)}
               </text>
             </g>
@@ -89,9 +131,6 @@ export function BarChart({
             const item = items[column.index]
             if (!item) return null
             const center = column.x + column.width / 2
-            // Крайнее значение не вылезает за край: прижимается к столбцу.
-            const edge = column.index === 0 ? 'start' : column.index === items.length - 1 ? 'end' : 'middle'
-            const peakX = edge === 'start' ? column.x : edge === 'end' ? column.x + column.width : center
             const body = (
               <>
                 <rect
@@ -102,16 +141,24 @@ export function BarChart({
                   height={height - MARGIN.top}
                 />
                 {column.height > 0 && <path className="chart__bar" d={columnPath(column)} />}
-                <text
-                  className={item.muted ? 'chart__label chart__label--muted' : 'chart__label'}
-                  x={center}
-                  y={height - 6}
-                  textAnchor="middle"
-                >
-                  {item.label}
-                </text>
+                {labelled.has(column.index) && (
+                  <text
+                    className={item.muted ? 'chart__label chart__label--muted' : 'chart__label'}
+                    x={center}
+                    y={height - 6}
+                    textAnchor="middle"
+                  >
+                    {item.label}
+                  </text>
+                )}
                 {column.index === peak && item.value !== null && (
-                  <text className="chart__value" x={peakX} y={column.top - 5} textAnchor={edge}>
+                  <text
+                    className="chart__value"
+                    // Не вылезает за края: у крайних столбцов прижимается к ним.
+                    x={withinEdges(center, textWidth(peakText(item.value), VALUE_FONT, family), left, width - MARGIN.right)}
+                    y={column.top - 5}
+                    textAnchor="middle"
+                  >
                     {peakText(item.value)}
                   </text>
                 )}

@@ -79,6 +79,34 @@ export function columnLayout(
   return { columns, ticks, baseline }
 }
 
+/** Воздух между соседними подписями. */
+const LABEL_GAP = 4
+
+/**
+ * Какие подписи показать, чтобы они не налезали: все, а не помещаются — через
+ * одну, через две и так далее, считая с последней: свежий месяц подписан всегда.
+ * Ширина 0 — подписи нет вовсе, шаг её не считает.
+ */
+export function visibleLabels(labels: readonly { center: number; width: number }[]): Set<number> {
+  const present = labels.map((_, index) => index).filter((index) => (labels[index]?.width ?? 0) > 0)
+  for (let step = 1; step < present.length; step += 1) {
+    const kept = present.filter((_, order) => (present.length - 1 - order) % step === 0)
+    const clear = kept.every((index, order) => {
+      const own = labels[index]
+      const next = labels[kept[order + 1] ?? -1]
+      if (!own || !next) return true
+      return own.center + own.width / 2 + LABEL_GAP <= next.center - next.width / 2
+    })
+    if (clear) return new Set(kept)
+  }
+  return new Set(present.slice(-1))
+}
+
+/** Середина подписи шириной `width`: над своим столбцом, но не за краями поля. */
+export function withinEdges(center: number, width: number, from: number, to: number): number {
+  return Math.max(from + width / 2, Math.min(center, to - width / 2))
+}
+
 const round = (value: number) => Math.round(value * 100) / 100
 
 /** Контур столбца: скруглённый верх, прямое основание. Пустой — пустая строка. */
