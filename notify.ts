@@ -15,10 +15,16 @@
  * Отсюда и ограничения: только Chrome на Android, только установленное
  * приложение, частоту и время решает браузер (примерно раз в сутки, без
  * гарантий). Выбрать время нельзя, но можно не шуметь ночью.
+ *
+ * Приложение, отдавшее сюда клиент сервера-будильника (`bell`, Я-51),
+ * напоминает по звонку в выбранный час (`bell.ts`), а пробуждение браузера
+ * остаётся запасным: молчит, пока звонку можно верить. Без `bell` всё ниже
+ * работает как прежде.
  */
 
 import type { KeyValue } from './core/db.ts'
-import { toDateStr } from './core/dates.ts'
+import { daysBetween, toDateStr, type DateStr } from './core/dates.ts'
+import { createBell, type Bell, type BellNotice, type BellRules, type BellSetup } from './bell.ts'
 
 /**
  * Имя фоновой проверки (Р-24 «Делу Время»). Общее на все напоминания
@@ -63,12 +69,63 @@ export type Topic = {
   target: string
   loudKey: string
   quietKey: string
+  /**
+   * Важный момент (`topic` у `Moment`) о том же поводе: в день, когда он
+   * звонит, эта тема молчит — иначе об одном пришло бы два уведомления.
+   */
+  sameAs?: string
+  /**
+   * Для тем «не записано»: день последней записи человека (null — записей
+   * нет). После `SILENT_AFTER` дней без записей тема замолкает до новой —
+   * `stillAsking`. Поля нет — правило темы не касается.
+   */
+  lastEntry?: DateStr | null
+}
+
+/** Столько дней подряд без записей тема «не записано» ещё зовёт; последний из них — прощальный. */
+export const SILENT_AFTER = 3
+
+/**
+ * Звать ли записывать: человек, бросивший учёт, от ежедневного упрёка
+ * не вернётся (Я-51). `last` — сегодня в последний раз: приложению стоит
+ * сказать это в тексте. Записей не было вовсе — `silent`.
+ *
+ * Считается от дня записи, а не от показанных уведомлений: счёт одинаков на
+ * всех устройствах, и план на дни вперёд обрывается сам.
+ */
+export function stillAsking(day: DateStr, lastEntry: DateStr | null): 'ask' | 'last' | 'silent' {
+  if (lastEntry === null) return 'silent'
+  const empty = daysBetween(lastEntry, day)
+  if (empty === SILENT_AFTER) return 'last'
+  return empty < SILENT_AFTER ? 'ask' : 'silent'
+}
+
+/**
+ * Темы, как их дальше видят оба пути — браузер и звонок.
+ *
+ * Общие ключи у двух тем значили бы, что громкое одной навсегда глушит
+ * другую: первой ключи остаются, следующей достаются свои.
+ */
+export function settleTopics(topics: readonly Topic[], day: DateStr): Topic[] {
+  const taken = new Set<string>()
+  return topics.map((topic) => {
+    const own = (key: string) => (taken.has(key) ? `${key}:${topic.tag}` : key)
+    const loudKey = own(topic.loudKey)
+    const quietKey = own(topic.quietKey)
+    taken.add(loudKey).add(quietKey)
+    const silent = topic.lastEntry !== undefined && stillAsking(day, topic.lastEntry) === 'silent'
+    return { ...topic, loudKey, quietKey, notice: silent ? null : topic.notice }
+  })
 }
 
 /** Что даёт приложение: свои темы на день и текст «напоминать не о чем». */
 export type ReminderRules = {
-  /** Темы на день `day` — по своим данным и своим правилам (у «Трапезы» — Р-30 «Трапезы»). */
-  topics: (day: string) => Promise<Topic[]>
+  /**
+   * Темы на день `day` — по своим данным и своим правилам (у «Трапезы» — Р-30
+   * «Трапезы»). `ringing` — звонок включён: он приходит точно в свой день,
+   * поэтому тема вправе звать не каждый день, а, скажем, на седьмой (Я-51).
+   */
+  topics: (day: string, ringing: boolean) => Promise<Topic[]>
   /** Уведомление «Проверить сейчас», когда напоминать не о чем: оно доказывает, что уведомления доходят. */
   idle: Notice
 }
@@ -126,7 +183,12 @@ export function planWake(state: {
 // ─── Журнал пробуждений ────────────────────────────────────────────────────
 
 /** Одно пробуждение фоновой проверки: когда и чем кончилось. */
-export type Wake = { at: string; result: RemindResult }
+export type Wake = {
+  at: string
+  result: RemindResult
+  /** `rang` — это был звонок сервера; `waits` — браузер разбудил, но напомнит звонок (Я-51). */
+  bell?: 'rang' | 'waits'
+}
 
 /** Сколько пробуждений помнить. Раз в сутки — это три недели. */
 export const LOG_SIZE = 20
@@ -156,20 +218,34 @@ export function combineResults(results: readonly RemindResult[]): RemindResult {
   return RESULT_ORDER.find((result) => results.includes(result)) ?? 'nothing'
 }
 
-function show(registration: ServiceWorkerRegistration, notice: Notice, loud: boolean): Promise<void> {
+/** Как выглядит уведомление. `scope` — адрес приложения целиком. */
+function look(scope: string, notice: Notice, loud: boolean): BellNotice {
   // `renotify`: ночное тихое уже лежит в шторке под той же темой, и без
   // этого флага замена его громким прошла бы молча. В типах DOM флага нет.
   const options = {
     body: notice.body,
-    tag: notice.tag,
+    // Тег общий на весь адрес, а на нём живёт вся семья: без имени
+    // приложения одинаковые темы соседей затирали бы друг друга.
+    tag: `${import.meta.env.BASE_URL}${notice.tag}`,
     icon: `${import.meta.env.BASE_URL}pwa-192x192.png`,
     lang: 'ru',
     silent: !loud,
     renotify: loud,
     // Адрес целиком: тап обрабатывает service worker, а у него нет роутера.
-    data: { url: `${registration.scope}#${notice.target}` },
+    data: { url: `${scope}#${notice.target}` },
   } as NotificationOptions
-  return registration.showNotification(notice.title, options)
+  return { title: notice.title, options }
+}
+
+function show(registration: ServiceWorkerRegistration, notice: Notice, loud: boolean): Promise<void> {
+  const { title, options } = look(registration.scope, notice, loud)
+  return registration.showNotification(title, options)
+}
+
+/** Адрес приложения без регистрации под рукой: звонок её не передаёт. */
+function ownScope(): string {
+  const base = import.meta.env.BASE_URL
+  return typeof location === 'undefined' ? base : new URL(base, location.href).href
 }
 
 // ─── Для экрана настроек ───────────────────────────────────────────────────
@@ -228,7 +304,19 @@ export async function disableReminders(): Promise<void> {
  * Собирается в `src/notify.ts` приложения; тот же объект зовут работник
  * (`remind`) и «Настройки» (остальное).
  */
-export function createReminders(settings: KeyValue, rules: ReminderRules) {
+export function createReminders(settings: KeyValue, rules: ReminderRules, setup?: BellSetup) {
+  const settled = {
+    async topics(day: DateStr): Promise<Topic[]> {
+      const ringing = bell !== null && (await bell.status()) === 'on'
+      return settleTopics(await rules.topics(day, ringing), day)
+    },
+  }
+  // Демо сервера не касается: план выдуманного лёг бы поверх настоящего (Я-51).
+  const bell: Bell | null =
+    setup && !setup.db.demo
+      ? createBell(settings, settled, setup, (notice, loud) => look(ownScope(), notice, loud), record)
+      : null
+
   /**
    * Показывает напоминание — со звуком не чаще раза в день.
    *
@@ -243,22 +331,45 @@ export function createReminders(settings: KeyValue, rules: ReminderRules) {
   ): Promise<RemindResult> {
     const force = options.force === true
     const now = options.now ?? new Date()
-    const result = await decide(registration, force, now)
+    if (!force && bell && (await bell.waits(now).catch(() => false))) {
+      await record({ at: now.toISOString(), result: 'nothing', bell: 'waits' })
+      return 'nothing'
+    }
+    // Упавший расчёт — тоже строка журнала: иначе кажется, что телефон не просыпался.
+    const result = force
+      ? await decide(registration, true, now)
+      : await decide(registration, false, now).catch((): RemindResult => 'failed')
     if (!force) await record({ at: now.toISOString(), result })
+    // Сказанное сейчас сегодняшнему звонку уже не повод.
+    if (!force && bell && (result === 'shown' || result === 'quiet')) {
+      await bell.replan('worker', now).catch(() => undefined)
+    }
     return result
   }
 
   async function decide(registration: ServiceWorkerRegistration, force: boolean, now: Date): Promise<RemindResult> {
     const day = toDateStr(now)
-    const topics = await rules.topics(day)
+    const topics = await (bell ?? settled).topics(day)
 
     if (force) return showAll(registration, topics)
 
-    const window = parseWindow(await settings.get<unknown>(WINDOW))
+    const window = await soundWindow()
     const results: RemindResult[] = []
     // По очереди: у каждого напоминания свои дни в настройках.
     for (const topic of topics) results.push(await remindTopic(registration, topic, day, now.getHours(), window))
+    for (const notice of (await bell?.lateMoments(now, topics).catch(() => [])) ?? []) {
+      const loud = inWindow(now.getHours(), window)
+      results.push(await show(registration, notice, loud).then(() => (loud ? 'shown' : 'quiet'), () => 'failed'))
+    }
     return combineResults(results)
+  }
+
+  /** Со звонком часы человека — одни: звук там, где не тихо. */
+  async function soundWindow(): Promise<ReminderWindow> {
+    const own = await bell?.status()
+    if (!bell || own !== 'on') return parseWindow(await settings.get<unknown>(WINDOW))
+    const { quiet } = await bell.readPrefs()
+    return { from: quiet.to, to: quiet.from }
   }
 
   /**
@@ -328,6 +439,33 @@ export function createReminders(settings: KeyValue, rules: ReminderRules) {
     return remind(reg, { force: true })
   }
 
+  /**
+   * Включены ли напоминания — звонком или пробуждением браузера: человеку
+   * важно, придёт ли. Чем именно — `bell.status()`.
+   */
+  async function status(): Promise<ReminderStatus> {
+    if (!bell) return reminderStatus()
+    const own = await bell.status()
+    if (own === 'unsupported') return reminderStatus()
+    if (own !== 'off') return own
+    return (await reminderStatus()) === 'on' ? 'on' : 'off'
+  }
+
+  /** Звонок — главным, пробуждение браузера — запасным: оно включается, где дают. */
+  async function enable(): Promise<ReminderStatus> {
+    if (!bell) return enableReminders()
+    // База «Звонка» не открылась — остаётся браузер.
+    const answer = await bell.enable().catch(() => 'unsupported' as const)
+    if (answer === 'denied' || answer === 'off') return answer
+    const spare = await enableReminders()
+    return answer === 'unsupported' ? spare : 'on'
+  }
+
+  async function disable(): Promise<void> {
+    await disableReminders()
+    await bell?.disable()
+  }
+
   async function readWindow(): Promise<ReminderWindow> {
     return parseWindow(await settings.get<unknown>(WINDOW))
   }
@@ -345,12 +483,25 @@ export function createReminders(settings: KeyValue, rules: ReminderRules) {
   return {
     remind,
     checkReminder,
-    reminderStatus,
-    enableReminders,
-    disableReminders,
+    reminderStatus: status,
+    enableReminders: enable,
+    disableReminders: disable,
     readWindow,
     saveWindow,
     readWakes,
+    /** Звонок (Я-51) — «Настройкам» и старту приложения. Null — клиента не дали или это демо. */
+    bell,
+    /** Что показать по звонку: `listen(zvonok, reminders.ring)` в `src/sw.ts` приложения. */
+    ring: bell?.ring ?? silent(),
+  }
+
+  /** Работник демо не видит, и сюда он не попадает; поле есть, чтобы звать без проверки. */
+  function silent(): BellRules {
+    return {
+      notice: () => Promise.resolve(null),
+      idle: look(ownScope(), rules.idle, false),
+      onRing: () => Promise.resolve(),
+    }
   }
 }
 

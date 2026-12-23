@@ -485,6 +485,15 @@ describe('оповещение об изменениях', () => {
     expect(await db.count('shelves')).toBe(1)
   })
 
+  it('записи принёс работник: экрану говорится то же, что о своих; чужое хранилище — нет', () => {
+    const seen: unknown[] = []
+    const off = db.onChange((event) => seen.push(event))
+    db.changedOutside('shelves')
+    db.changedOutside('settings')
+    off()
+    expect(seen).toEqual([{ store: 'shelves', origin: 'remote', count: 1 }])
+  })
+
   it('отписка работает', async () => {
     let calls = 0
     const off = db.onChange(() => {
