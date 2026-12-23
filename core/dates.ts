@@ -128,18 +128,28 @@ export function nowIso(): string {
   return new Date().toISOString()
 }
 
+/** Самая большая добавка `stampAfter`. */
+const MAX_STEP_MS = 1000
+
 /**
  * Время новой правки записи, у которой уже стоит `was`: сейчас, а если `was`
- * впереди — на миллисекунду позже него (Я-53).
+ * впереди — чуть позже него (Я-53).
  *
  * Правку делают, видя прежнюю версию, значит она позже — что бы ни говорили
  * часы. Иначе запись с устройства, чьи часы убежали вперёд, нельзя ни
  * исправить, ни удалить на другом: слияние каждый раз вернёт прежнее.
+ *
+ * «Чуть» — случайное, до секунды: два устройства, правящие одну запись «из
+ * будущего» без связи, с ровной миллисекундой получали одинаковое время,
+ * а прежнее ядро ничью не решает — и устройства не сходились никогда.
  */
 export function stampAfter(was: string | undefined, now: string = nowIso()): string {
   if (was === undefined || was < now) return now
   const at = Date.parse(was)
-  return Number.isNaN(at) ? now : new Date(at + 1).toISOString()
+  if (Number.isNaN(at)) return now
+  // Две правки подряд на одном устройстве — не гонка: хватает миллисекунды.
+  const step = was === now ? 1 : 1 + Math.floor(Math.random() * MAX_STEP_MS)
+  return new Date(at + step).toISOString()
 }
 
 /**
