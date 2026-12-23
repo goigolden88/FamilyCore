@@ -43,11 +43,14 @@ export type SharedDb = {
   onChange(listener: (event: SharedChangeEvent) => void): () => void
   exportAll(): Promise<Snapshot>
   putMany(store: string, records: readonly Base[]): Promise<Base[]>
+  restore(refs: readonly { store: string; id: string }[]): Promise<number>
 }
 
 /** Конфиг — то, что из него нужно общему интерфейсу. */
 export type SharedConfig = Pick<AppConfig<StoreMap>, 'name' | 'dbName' | 'schemaVersion' | 'about'> & {
   stores: readonly string[]
+  /** Что лежит в хранилище — словами: запасная подпись «Недавно удалённого» (Я-54). */
+  storeNotes?: { readonly [store: string]: string }
   /** Функция демо-данных (Я-44): интерфейсу важно только, есть ли она. */
   demo?: unknown
 }

@@ -912,3 +912,94 @@ describe('миграция — путь установленной копии', 
     await expect(db.createLegacyBase(2, {})).rejects.toThrow('Схемы 2 не бывает')
   })
 })
+
+describe('страница прежней версии при базе новой — Я-55', () => {
+  const step = (over: Partial<Migration>): Migration => ({ to: 2, note: '', additive: true, run: () => {}, ...over })
+  const raised = (steps: Migration[]) =>
+    createDb(shelfConfig({ schemaVersion: Math.max(...steps.map((each) => each.to)), migrations: steps }))
+
+  it('добавилось новое — прежняя дописывает своё, и новая это видит', async () => {
+    await db.put('shelves', item('i1'))
+    // Другая вкладка обновилась: база поднята, соединение прежней отпущено.
+    const next = raised([step({})])
+    try {
+      await next.ready()
+      await db.put('shelves', item('i2', { name: 'Набрано до обновления' }))
+      expect((await next.get('shelves', 'i2'))?.name).toBe('Набрано до обновления')
+      expect((await db.listDirty()).map((ref) => ref.id)).toEqual(['i1', 'i2'])
+    } finally {
+      await next.close()
+    }
+  })
+
+  it('форма записей изменилась — не пишет, а говорит, что делать', async () => {
+    await db.put('shelves', item('i1'))
+    const next = raised([step({ additive: false }), step({ to: 3 })])
+    try {
+      await next.ready()
+      await expect(db.put('shelves', item('i1', { name: 'Старая форма' }))).rejects.toThrow('Скопируйте набранное')
+      expect((await next.get('shelves', 'i1'))?.name).toBe('Чтение')
+    } finally {
+      await next.close()
+    }
+  })
+
+  it('пометку хранилища, которого прежняя не знает, не видит и не снимет', async () => {
+    await db.put('shelves', item('i1'))
+    const raw = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('polka')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const tx = raw.transaction('dirty', 'readwrite')
+    tx.objectStore('dirty').put({ store: 'новое', id: 'n1', at: T1 })
+    await new Promise((resolve) => (tx.oncomplete = resolve))
+    raw.close()
+    expect((await db.listDirty()).map((ref) => ref.store)).toEqual(['shelves'])
+  })
+})
+
+describe('возврат удалённого — Я-54', () => {
+  it('та же запись без метки, позже надгробия и в очереди на отправку', async () => {
+    await db.put('shelves', item('i1', { name: 'Отпуск' }))
+    await db.remove('shelves', 'i1')
+    const tomb = (await db.getAll('shelves', { includeDeleted: true }))[0]
+    await db.clearDirty(await db.listDirty())
+
+    expect(await db.restore([{ store: 'shelves', id: 'i1' }])).toBe(1)
+    const back = await db.get('shelves', 'i1')
+    expect(back).toEqual({ id: 'i1', name: 'Отпуск', order: 0, updatedAt: back?.updatedAt })
+    expect((back?.updatedAt ?? '') > (tomb?.updatedAt ?? '')).toBe(true)
+    expect(await db.listDirty()).toEqual([{ store: 'shelves', id: 'i1', at: back?.updatedAt }])
+  })
+
+  it('живое, незнакомое и чужое хранилище не трогаются', async () => {
+    const live = await db.put('shelves', item('i1'))
+    const refs = [
+      { store: 'shelves', id: 'i1' },
+      { store: 'shelves', id: 'нет' },
+      { store: 'settings', id: 'folds' },
+    ]
+    expect(await db.restore(refs)).toBe(0)
+    expect(await db.get('shelves', 'i1')).toEqual(live)
+  })
+
+  it('несколько хранилищ разом; экранам — и своё событие, и «пришло извне»', async () => {
+    await db.put('shelves', item('i1'))
+    await db.putMany('sessions', [mark('m1'), mark('m2')])
+    await db.remove('shelves', 'i1')
+    await db.putMany('sessions', [mark('m1', { deleted: true }), mark('m2', { deleted: true })])
+
+    const events: string[] = []
+    const off = db.onChange((event) => events.push(`${event.store} ${event.origin}`))
+    const all = [
+      { store: 'sessions', id: 'm1' },
+      { store: 'shelves', id: 'i1' },
+      { store: 'sessions', id: 'm2' },
+    ]
+    expect(await db.restore(all)).toBe(3)
+    off()
+    expect(await db.count('sessions')).toBe(2)
+    expect(events).toEqual(['shelves local', 'shelves remote', 'sessions local', 'sessions remote'])
+  })
+})

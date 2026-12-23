@@ -124,3 +124,27 @@ describe('часы телефона впереди на два часа', () => 
     expect((await round()).map((record) => record?.name)).toEqual(['Ещё лучше', 'Ещё лучше'])
   })
 })
+
+describe('возвращённое побеждает надгробие (Я-54)', () => {
+  it('удалил на телефоне, разошлось, вернул на ноутбуке с отстающими часами — вернулось везде', async () => {
+    const api = repository()
+    const phone = await device(api)
+    const laptop = await device(api)
+    clock('2026-12-23T14:00:00Z')
+    await phone.db.put('shelves', { id: 'k', updatedAt: '', name: 'Отпуск', order: 0 })
+    await phone.db.remove('shelves', 'k')
+    await phone.sync()
+
+    clock('2026-12-23T12:30:00Z') // часы ноутбука на полтора часа позади
+    await laptop.sync()
+    expect((await laptop.db.get('shelves', 'k'))?.deleted).toBe(true)
+    expect(await laptop.db.restore([{ store: 'shelves', id: 'k' }])).toBe(1)
+    for (const each of [laptop, phone, laptop, phone]) await each.sync()
+
+    for (const { db } of [phone, laptop]) {
+      const record = await db.get('shelves', 'k')
+      expect(record?.name).toBe('Отпуск')
+      expect(record?.deleted).toBeUndefined()
+    }
+  })
+})

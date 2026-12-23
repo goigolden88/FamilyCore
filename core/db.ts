@@ -148,6 +148,13 @@ export function checkSnapshotVersion(
   )
 }
 
+/**
+ * Ключ в `meta`: с какой версии схемы код уживается с этой базой — дальше были
+ * только добавления. Пишется вместе с миграциями, читает его страница, отставшая
+ * от базы (Я-55).
+ */
+const WORKS_FROM = 'worksFrom'
+
 // ─── Постоянное хранилище ──────────────────────────────────────────────────
 
 /**
@@ -465,18 +472,13 @@ export function createDb<R extends StoreMap>(
         }
       }
 
-      request.onsuccess = () => {
-        const database = request.result
-        // Другая вкладка запросила версию выше. Не отпустим соединение —
-        // её обновление зависнет молча, и она останется на старой схеме.
-        database.onversionchange = () => {
-          database.close()
-          connection = null
-        }
-        resolve(database)
-      }
+      request.onsuccess = () => resolve(yielding(request.result))
 
-      request.onerror = () => reject(request.error ?? new Error('База не открылась'))
+      request.onerror = () => {
+        const error = request.error
+        if (error?.name === 'VersionError') resolve(openRaised())
+        else reject(error ?? new Error('База не открылась'))
+      }
       request.onblocked = () =>
         reject(new Error('База занята другой вкладкой приложения. Закройте её и обновите страницу.'))
     })
@@ -487,6 +489,50 @@ export function createDb<R extends StoreMap>(
     })
 
     return connection
+  }
+
+  /**
+   * Другая вкладка запросила версию выше. Не отпустим соединение —
+   * её обновление зависнет молча, и она останется на старой схеме.
+   */
+  function yielding(database: IDBDatabase): IDBDatabase {
+    database.onversionchange = () => {
+      database.close()
+      connection = null
+    }
+    return database
+  }
+
+  /**
+   * Базу уже подняла новая версия приложения — из другого окна или работник, —
+   * а эта страница ещё прежняя: обновление ждёт, пока человек допишет (Я-55).
+   * Записать набранное она обязана.
+   *
+   * С добавленным позже прежний код уживается — ровно это значит `additive`;
+   * по какую версию так, база говорит сама (`WORKS_FROM`). Форма записей
+   * изменилась — пускать нельзя: он записал бы старую поверх новой.
+   */
+  function openRaised(): Promise<IDBDatabase> {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(name)
+      request.onerror = () => reject(request.error ?? new Error('База не открылась'))
+      request.onsuccess = () => {
+        const database = yielding(request.result)
+        const row = req<{ value: unknown } | undefined>(
+          database.transaction('meta', 'readonly').objectStore('meta').get(WORKS_FROM),
+        )
+        const refuse = () => {
+          database.close()
+          reject(
+            new Error('Приложение обновилось, а здесь открыта прежняя версия. Скопируйте набранное и обновите страницу.'),
+          )
+        }
+        row.then((found) => {
+          if (typeof found?.value === 'number' && found.value <= config.schemaVersion) resolve(database)
+          else refuse()
+        }, refuse)
+      }
+    })
   }
 
   /**
@@ -505,6 +551,9 @@ export function createDb<R extends StoreMap>(
     for (const migration of [...config.migrations].sort((a, b) => a.to - b.to)) {
       if (migration.to > from && migration.to <= to) migration.run(database, tx)
     }
+
+    const reshaped = config.migrations.filter((step) => !step.additive && step.to <= to).map((step) => step.to)
+    tx.objectStore('meta').put({ key: WORKS_FROM, value: Math.max(1, ...reshaped) })
   }
 
   /**
@@ -747,6 +796,59 @@ export function createDb<R extends StoreMap>(
   }
 
   /**
+   * Вернуть удалённое (Я-54): те же записи без метки. Это обычная правка на
+   * устройстве — время позже надгробия (Я-53), пометка на отправку, — поэтому
+   * возвращённое побеждает удаление на всех устройствах.
+   *
+   * Все хранилища — одной транзакцией: машина без своих записей хуже, чем
+   * ничего. Берётся то, что лежит в базе сейчас, а не то, что видел экран:
+   * уже возвращённое другим окном не переписывается.
+   *
+   * Отдаёт, сколько вернулось.
+   */
+  async function restore(refs: readonly { store: string; id: string }[]): Promise<number> {
+    const wanted = SYNCED.map((store) => ({
+      store,
+      ids: [...new Set(refs.filter((ref) => ref.store === store).map((ref) => ref.id))],
+    })).filter(({ ids }) => ids.length > 0)
+    if (wanted.length === 0) return 0
+
+    const now = nowIso()
+    const database = await open()
+    const tx = database.transaction([...wanted.map(({ store }) => store), 'dirty'], 'readwrite')
+    const done = finished(tx)
+    const dirty = tx.objectStore('dirty')
+    const back = new Map<S_, number>()
+
+    for (const { store, ids } of wanted) {
+      const target = tx.objectStore(store)
+      for (const id of ids) {
+        const request = target.get(id) as IDBRequest<Base | undefined>
+        request.onsuccess = () => {
+          const record = request.result
+          if (!record?.deleted) return
+          const { deleted: _deleted, movedTo: _movedTo, ...rest } = record
+          const next: Base = { ...rest, updatedAt: stampAfter(record.updatedAt, now) }
+          target.put(next)
+          dirty.put({ store, id, at: next.updatedAt } satisfies DirtyRef<R>)
+          back.set(store, (back.get(store) ?? 0) + 1)
+        }
+      }
+    }
+    await done
+
+    let total = 0
+    for (const [store, count] of back) {
+      total += count
+      announce({ store, origin: 'local', count })
+      // Записал не экран, которому эти записи принадлежат: тем, кто своих правок
+      // не перечитывает, это такое же чужое изменение, как пришедшее с сервера.
+      changedOutside(store)
+    }
+    return total
+  }
+
+  /**
    * Слияние по правилу Р-07 «Дневников»: по `id` побеждает версия с более поздним
    * `updatedAt`. Сравнение по отдельной записи, а не по файлу целиком —
    * иначе запись с телефона затирает запись с компа. Сравнивает `write` —
@@ -767,7 +869,10 @@ export function createDb<R extends StoreMap>(
   async function listDirty(): Promise<DirtyRef<R>[]> {
     const database = await open()
     const tx = database.transaction('dirty', 'readonly')
-    return req<DirtyRef<R>[]>(tx.objectStore('dirty').getAll())
+    const refs = await req<DirtyRef<R>[]>(tx.objectStore('dirty').getAll())
+    // Хранилище новой версии на странице прежней (`openRaised`): пометку оставляем
+    // тому, кто знает, что с ней делать.
+    return refs.filter((ref) => (SYNCED as readonly string[]).includes(ref.store))
   }
 
   /**
@@ -983,6 +1088,7 @@ export function createDb<R extends StoreMap>(
     putMany,
     putRemote,
     remove,
+    restore,
     merge,
     listDirty,
     clearDirty,

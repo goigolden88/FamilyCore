@@ -139,6 +139,31 @@ a {
   text-align: center;
 }
 
+/* «Вышла новая версия» (Я-55): тихая строка, а не тревога. */
+.update-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+  padding: 6px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.update-bar__btn {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
 .content {
   flex: 1;
   width: 100%;
@@ -453,6 +478,33 @@ a.chart__col:focus-visible .chart__label {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 12px;
+}
+
+/* ─── Недавно удалённое (Я-54) ────────────────────────────────────────────── */
+
+.deleted {
+  margin-bottom: 12px;
+}
+
+.deleted__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Подпись — сколько поместится; на узком телефоне кнопка уходит под неё. */
+.deleted__text {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.deleted__text .muted {
+  font-size: 14px;
 }
 
 /* ─── Сворачивание ───────────────────────────────────────────────────────── */
