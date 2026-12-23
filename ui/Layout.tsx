@@ -1,6 +1,7 @@
 import { NavLink, Outlet } from 'react-router-dom'
 import { DemoBar } from './Demo.tsx'
 import { ScrollButtons } from './ScrollButtons.tsx'
+import { UpdateBar } from './UpdateBar.tsx'
 
 /** Вкладка нижней панели: адрес, подпись, совпадение адреса целиком. */
 export type Tab = { to: string; name: string; end: boolean }
@@ -21,6 +22,8 @@ export function Layout({ tabs }: { tabs: readonly Tab[] }) {
     <div className="layout">
       {/* В демо — полоса над каждым экраном (Я-44); вне демо её нет. */}
       <DemoBar />
+      {/* «Вышла новая версия» (Я-55): только если само не обновилось. */}
+      <UpdateBar />
       <main className="content">
         <Outlet />
       </main>
