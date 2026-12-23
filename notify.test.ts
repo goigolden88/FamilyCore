@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { KeyValue } from './core/db.ts'
 import {
   appendWake,
@@ -11,6 +11,8 @@ import {
   parseWindow,
   planWake,
   REMINDER_TAG,
+  settleTopics,
+  stillAsking,
   type Topic,
   type Wake,
 } from './notify.ts'
@@ -165,6 +167,22 @@ const dayTopic = (notice: Topic['notice']): Topic => ({
   quietKey: DAY_KEYS.quiet,
 })
 
+describe('правило тишины', () => {
+  it('три пустых дня зовёт, третий — последний, дальше молчит; без записей вовсе — молчит', () => {
+    const days = ['2026-09-10', '2026-09-11', '2026-09-12', '2026-09-13', '2026-09-14', '2026-10-14']
+    expect(days.map((day) => stillAsking(day, '2026-09-10'))).toEqual(['ask', 'ask', 'ask', 'last', 'silent', 'silent'])
+    expect(stillAsking('2026-09-10', '2026-09-12')).toBe('ask')
+    expect(stillAsking('2026-09-10', null)).toBe('silent')
+  })
+
+  it('темы без `lastEntry` правило не касается', () => {
+    const notice = { title: 'Срок', body: '' }
+    const [plain, silent] = settleTopics([dayTopic(notice), { ...dayTopic(notice), tag: 'log', lastEntry: null }], '2026-09-13')
+    expect(plain?.notice).toEqual(notice)
+    expect(silent?.notice).toBeNull()
+  })
+})
+
 describe('createReminders', () => {
   const afternoon = new Date(2026, 8, 13, 14, 0)
   const night = new Date(2026, 8, 13, 3, 0)
@@ -211,6 +229,36 @@ describe('createReminders', () => {
 
     expect(await reminders.remind(reg, { now: afternoon })).toBe('shown')
     expect(shown.map((each) => each.title)).toEqual(['Обзор'])
+  })
+
+  it('две темы с одними ключами — вторая получает свои и не глохнет навсегда', async () => {
+    const settings = memory()
+    const { reg, shown } = registration()
+    const reminders = createReminders(
+      settings,
+      rules(() => [dayTopic({ title: 'Месяц', body: '' }), { ...dayTopic({ title: 'Платежи', body: '' }), tag: 'pay' }]),
+    )
+    await reminders.remind(reg, { now: afternoon })
+    expect(shown.map((each) => each.title)).toEqual(['Месяц', 'Платежи'])
+    expect(await reminders.remind(reg, { now: afternoon })).toBe('already')
+    // Ключ первой прежний: обновление не повторяет сказанное сегодня.
+    expect(settings.data.get(DAY_KEYS.loud)).toBe('2026-09-13')
+    expect(settings.data.get(`${DAY_KEYS.loud}:pay`)).toBe('2026-09-13')
+  })
+
+  it('тег — с именем приложения: сосед по адресу не затирает', async () => {
+    const { reg, shown } = registration()
+    const reminders = createReminders(memory(), rules(() => [dayTopic({ title: 'День пуст', body: '' })]))
+    vi.stubEnv('BASE_URL', '/Polka/')
+    await reminders.remind(reg, { now: afternoon })
+    vi.unstubAllEnvs()
+    expect(shown[0]?.options.tag).toBe('/Polka/day')
+  })
+
+  it('темы упали — в журнале «сбой», а не пустота', async () => {
+    const reminders = createReminders(memory(), { topics: () => Promise.reject(new Error('база')), idle: IDLE })
+    expect(await reminders.remind(registration().reg, { now: afternoon })).toBe('failed')
+    expect((await reminders.readWakes())[0]?.result).toBe('failed')
   })
 
   it('темы считаются на день пробуждения', async () => {

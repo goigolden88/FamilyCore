@@ -17,6 +17,9 @@
  * Работника собирает приложение: его `src/sw.ts` — точка входа
  * `injectManifest` — зовёт `startWorker` со своим напоминанием. О чём
  * напоминать, ядро не знает (Р-48 «Трапезы»).
+ *
+ * Пуши сервера-будильника (Я-51) слушает его же клиент — `listen(zvonok,
+ * reminders.ring)` рядом со `startWorker`; здесь о них знает только тап.
  */
 
 import { clientsClaim } from 'workbox-core'
@@ -39,7 +42,7 @@ type Scope = {
     matchAll(options: {
       type: 'window'
       includeUncontrolled: boolean
-    }): Promise<readonly { focus(): Promise<unknown>; navigate(url: string): Promise<unknown> }[]>
+    }): Promise<readonly { url: string; focus(): Promise<unknown>; navigate(url: string): Promise<unknown> }[]>
     openWindow(url: string): Promise<unknown>
   }
   addEventListener(
@@ -98,9 +101,12 @@ export function startWorker(options: {
 }
 
 async function openApp(url: string): Promise<unknown> {
+  // На одном адресе живёт вся семья: окно соседа чужим работником не
+  // переводится, и тап при открытом соседе не вёл бы никуда.
   const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-  const open = windows[0]
+  const open = windows.find((each) => each.url.startsWith(self.registration.scope))
   if (!open) return self.clients.openWindow(url)
   await open.focus()
-  return open.navigate(url)
+  // Окном может править ещё прежний работник — тогда браузер отказывает.
+  return open.navigate(url).catch(() => self.clients.openWindow(url))
 }

@@ -1,0 +1,550 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { KeyValue } from './core/db.ts'
+import { addDays, toDateStr } from './core/dates.ts'
+import {
+  afterQuiet,
+  BELL_KEYS,
+  isMissed,
+  isQuiet,
+  parseQuiet,
+  parseTime,
+  PLAN_DAYS,
+  regularTime,
+  type BellAlarm,
+  type BellAnswer,
+  type BellSetup,
+  type Moment,
+} from './bell.ts'
+import { createReminders, DAY_KEYS, type Topic } from './notify.ts'
+
+// Приложение и сервер выдуманные: клиент «Звонка» ядру приходит аргументом.
+
+const DAY = '2026-12-23'
+const at = (hour: number, minute = 0, day = 23) => new Date(2026, 11, day, hour, minute)
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(at(15))
+})
+afterEach(() => vi.useRealTimers())
+
+function memory(): KeyValue & { data: Map<string, unknown> } {
+  const data = new Map<string, unknown>()
+  return {
+    data,
+    get: <T>(key: string) => Promise.resolve(data.get(key) as T | undefined),
+    set: (key, value) => Promise.resolve(void data.set(key, value)),
+    remove: (key) => Promise.resolve(void data.delete(key)),
+    keys: () => Promise.resolve([...data.keys()]),
+  }
+}
+
+type World = {
+  /** Дни, в которые день уже записан. */
+  filled: Set<string>
+  moments: Moment[]
+  answer: BellAnswer
+  status: 'unsupported' | 'denied' | 'off' | 'on'
+}
+
+/** Приложение со звонком: тема дня, важные моменты, сервер-подделка и показанное. */
+function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: (day: string) => Topic[] } = {}) {
+  const world: World = { filled: new Set(), moments: [], answer: 'sent', status: 'on' }
+  const plans: { alarms: BellAlarm[]; quiet: unknown }[] = []
+  const calls: string[] = []
+  const settings = memory()
+  const listeners = new Set<(event: { store: string }) => void>()
+  const shown: { title: string; options: NotificationOptions }[] = []
+  const registration = {
+    scope: 'https://example.org/Polka/',
+    showNotification: (title: string, options: NotificationOptions) => Promise.resolve(void shown.push({ title, options })),
+  } as unknown as ServiceWorkerRegistration
+
+  const { extra, ...setup } = over
+  const reminders = createReminders(
+    settings,
+    {
+      topics: (day) =>
+        Promise.resolve([
+          {
+            notice: world.filled.has(day) ? null : { title: 'День пуст', body: 'Запиши' },
+            tag: 'day',
+            target: '/',
+            loudKey: DAY_KEYS.loud,
+            quietKey: DAY_KEYS.quiet,
+            sameAs: 'due',
+          },
+          ...(extra?.(day) ?? []),
+        ]),
+      idle: { title: 'Не о чем', body: 'Проверка руками', tag: 'day', target: '/' },
+    },
+    {
+      zvonok: {
+        status: () => Promise.resolve(world.status),
+        enable: () => {
+          calls.push('enable')
+          world.status = 'on'
+          return Promise.resolve('sent')
+        },
+        disable: () => Promise.resolve(void calls.push('disable')),
+        setPlan: (plan) => {
+          plans.push(plan)
+          return Promise.resolve(world.answer)
+        },
+        sync: () => {
+          calls.push('sync')
+          return Promise.resolve('off')
+        },
+        test: () => Promise.resolve(null),
+      },
+      db: {
+        demo: false,
+        name: 'polka',
+        onChange: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        changedOutside: () => undefined,
+      },
+      time: '20:00',
+      topics: [
+        { topic: 'day', label: 'Пустой день' },
+        { topic: 'due', label: 'Пора' },
+      ],
+      idle: { title: 'День записан', body: 'Всё на месте', target: '/' },
+      important: {
+        list: () => Promise.resolve(world.moments),
+        notice: (topic) => Promise.resolve({ title: `Пора: ${topic}`, body: 'Сегодня', target: '/due' }),
+      },
+      ...setup,
+    },
+  )
+  const bell = reminders.bell
+  if (!bell) throw new Error('звонка нет')
+  /** Пуш пришёл: как клиент «Звонка» — спросить каждую тему, потом итог. */
+  async function ring(...alarms: BellAlarm[]) {
+    const notices = []
+    for (const alarm of alarms) notices.push(await reminders.ring.notice(alarm.topic, alarm))
+    const some = notices.some(Boolean)
+    await reminders.ring.onRing({ at: Date.now(), alarms, shown: some ? 'notice' : 'idle' })
+    return notices
+  }
+  const last = () => plans.at(-1)?.alarms ?? []
+  return { world, plans, calls, settings, listeners, shown, registration, reminders, bell, ring, last }
+}
+
+const dayAlarm = (hour = 20, day = DAY): BellAlarm => ({
+  id: `day-${day}`,
+  topic: 'day',
+  kind: 'regular',
+  at: at(hour, 0, Number(day.slice(8))).getTime(),
+})
+
+describe('часы', () => {
+  it('кривое в настройках — умолчание', () => {
+    expect(parseTime('21:30', '20:00')).toBe('21:30')
+    expect(parseTime('24:00', '20:00')).toBe('20:00')
+    expect(parseTime(undefined, '20:00')).toBe('20:00')
+    expect(parseQuiet({ from: 23, to: 7 })).toEqual({ from: 23, to: 7 })
+    expect(parseQuiet({ from: 23, to: 24 })).toEqual({ from: 22, to: 9 })
+    expect(parseQuiet(null)).toEqual({ from: 22, to: 9 })
+  })
+
+  it('тихие часы через полночь; равные концы — тихих нет', () => {
+    const quiet = { from: 22, to: 9 }
+    expect([21, 22, 3, 8, 9].map((hour) => isQuiet(hour, quiet))).toEqual([false, true, true, true, false])
+    expect(isQuiet(3, { from: 0, to: 0 })).toBe(false)
+  })
+
+  it('выбранное время в тихих часах — их конец того же дня', () => {
+    expect(regularTime({ time: '20:00', quiet: { from: 22, to: 9 } })).toBe('20:00')
+    expect(regularTime({ time: '23:15', quiet: { from: 22, to: 9 } })).toBe('09:00')
+  })
+
+  it('момент после тихих часов', () => {
+    const quiet = { from: 22, to: 9 }
+    expect(afterQuiet(at(15).getTime(), quiet)).toBe(at(15).getTime())
+    expect(afterQuiet(at(23, 30).getTime(), quiet)).toBe(at(9, 0, 24).getTime())
+    expect(afterQuiet(at(3).getTime(), quiet)).toBe(at(9).getTime())
+  })
+
+  it('пропал — назначен, срок с запасом вышел, а не отзвонил; ночной ждёт конца тишины', () => {
+    const quiet = { from: 22, to: 9 }
+    const alarm = dayAlarm()
+    expect(isMissed([alarm], {}, at(21).getTime(), quiet)).toBe(false)
+    expect(isMissed([alarm], {}, at(23).getTime(), quiet)).toBe(true)
+    expect(isMissed([alarm], { [alarm.id]: 1 }, at(23).getTime(), quiet)).toBe(false)
+    expect(isMissed([{ ...alarm, at: at(23).getTime() }], {}, at(3, 0, 24).getTime(), quiet)).toBe(false)
+  })
+})
+
+describe('план', () => {
+  it('регулярное — раз в день в выбранный час, на две недели; тихие часы — серверу', async () => {
+    const { bell, plans, last } = app()
+    expect(await bell.replan()).toBe(true)
+    expect(last()).toHaveLength(PLAN_DAYS)
+    expect(last()[0]).toEqual(dayAlarm())
+    expect(last()[1]?.at).toBe(at(20, 0, 24).getTime())
+    expect(plans[0]?.quiet).toEqual({ from: '22:00', to: '09:00' })
+  })
+
+  it('день записан — сегодняшнего будильника нет, завтрашний на месте', async () => {
+    const { bell, world, last } = app()
+    world.filled.add(DAY)
+    await bell.replan()
+    expect(last().map(({ id }) => id)).not.toContain(`day-${DAY}`)
+    expect(last()[0]?.id).toBe('day-2026-12-24')
+  })
+
+  it('время прошло — сегодня уже не звонить; но ждавший звонок из плана не выпадает', async () => {
+    const late = app()
+    vi.setSystemTime(at(21))
+    await late.bell.replan()
+    expect(late.last()[0]?.id).toBe('day-2026-12-24')
+
+    const waiting = app()
+    vi.setSystemTime(at(19, 59))
+    await waiting.bell.replan()
+    vi.setSystemTime(at(20, 0))
+    await waiting.bell.replan()
+    expect(waiting.last()[0]?.id).toBe(`day-${DAY}`)
+  })
+
+  it('браузер сегодня уже напомнил со звуком — звонка о том же нет', async () => {
+    const { bell, settings, last } = app()
+    settings.data.set(DAY_KEYS.loud, DAY)
+    await bell.replan()
+    expect(last()[0]?.id).toBe('day-2026-12-24')
+  })
+
+  it('выключенная тема не ставит будильник — ни регулярная, ни важная', async () => {
+    const { bell, world, last } = app()
+    world.moments = [{ topic: 'due', at: at(18) }]
+    await bell.savePrefs({ off: ['day'] })
+    expect(last().map(({ topic }) => topic)).toEqual(['due'])
+    await bell.savePrefs({ off: ['day', 'due'] })
+    expect(last()).toEqual([])
+  })
+
+  it('новое время и тихие часы — сразу новый план', async () => {
+    const { bell, plans, last } = app()
+    await bell.savePrefs({ time: '19:30' })
+    expect(last()[0]?.at).toBe(at(19, 30).getTime())
+    await bell.savePrefs({ quiet: { from: 0, to: 0 } })
+    expect(plans.at(-1)?.quiet).toBeNull()
+  })
+
+  it('важный момент: в свой день регулярное о том же молчит; одинаковые — одним звонком', async () => {
+    const { bell, world, last } = app()
+    world.moments = [
+      { topic: 'due', at: at(10, 0, 25) },
+      { topic: 'due', at: at(10, 0, 25) },
+    ]
+    await bell.replan()
+    const ids = last().map(({ id }) => id)
+    expect(ids).not.toContain('day-2026-12-25')
+    expect(ids).toContain('day-2026-12-26')
+    expect(last().filter(({ topic }) => topic === 'due')).toEqual([
+      { id: expect.stringMatching(/^due-\d+$/), topic: 'due', kind: 'important', at: at(10, 0, 25).getTime() },
+    ])
+  })
+
+  it('прошедший момент, которого в плане не было, не ставится: показался бы с чужим звонком', async () => {
+    const { bell, world, last } = app()
+    world.moments = [{ topic: 'due', at: at(10) }]
+    await bell.replan()
+    expect(last().map(({ topic }) => topic)).not.toContain('due')
+    // И регулярное о том же поводе сегодня не глушит.
+    expect(last()[0]?.id).toBe(`day-${DAY}`)
+  })
+
+  it('темы считаются от сегодня по порядку', async () => {
+    const days: string[] = []
+    const { bell } = app({
+      extra: (day) => {
+        days.push(day)
+        return []
+      },
+    })
+    await bell.replan()
+    expect(days).toEqual(Array.from({ length: PLAN_DAYS }, (_, i) => addDays(DAY, i)))
+  })
+
+  it('звонок выключен — плана нет; выключенное без сети досылается', async () => {
+    const { bell, world, plans, calls } = app()
+    world.status = 'off'
+    expect(await bell.replan()).toBe(false)
+    expect(plans).toEqual([])
+    expect(calls).toEqual(['sync'])
+  })
+})
+
+describe('звонок пришёл', () => {
+  it('повод в силе — со звуком, день отмечен, сегодняшнего в плане больше нет', async () => {
+    const { bell, ring, settings, last, reminders } = app()
+    await bell.replan()
+    vi.setSystemTime(at(20, 0))
+    const [notice] = await ring(dayAlarm())
+    expect(notice).toMatchObject({ title: 'День пуст', options: { silent: false, tag: '/day', data: { url: '/#/' } } })
+    expect(settings.data.get(DAY_KEYS.loud)).toBe(DAY)
+    expect(last()[0]?.id).toBe('day-2026-12-24')
+    expect(await reminders.readWakes()).toEqual([{ at: at(20).toISOString(), result: 'shown', bell: 'rang' }])
+  })
+
+  it('день заполнили на другом устройстве: свежее берётся до показа, повода нет — тихая строка', async () => {
+    const made = app({
+      refresh: () => {
+        made.world.filled.add(DAY)
+        return Promise.resolve()
+      },
+    })
+    const { ring, reminders, settings } = made
+    vi.setSystemTime(at(20, 0))
+    expect(await ring(dayAlarm())).toEqual([null])
+    expect(reminders.ring.idle).toMatchObject({ title: 'День записан', options: { silent: true } })
+    expect(settings.data.has(DAY_KEYS.loud)).toBe(false)
+    expect((await reminders.readWakes())[0]).toMatchObject({ result: 'nothing', bell: 'rang' })
+  })
+
+  it('без сети показывается по своим данным', async () => {
+    const { ring } = app({ refresh: () => Promise.reject(new Error('нет сети')) })
+    expect((await ring(dayAlarm()))[0]?.title).toBe('День пуст')
+  })
+
+  it('браузер уже напомнил сегодня — то же место, без звука', async () => {
+    const { ring, settings } = app()
+    settings.data.set(DAY_KEYS.loud, DAY)
+    expect((await ring(dayAlarm()))[0]?.options).toMatchObject({ silent: true, tag: '/day' })
+  })
+
+  it('пуш дошёл ночью — без звука', async () => {
+    const { ring } = app()
+    vi.setSystemTime(at(23, 10))
+    expect((await ring(dayAlarm()))[0]?.options?.silent).toBe(true)
+  })
+
+  it('важный момент — текст приложения по теме; выключенная молчит', async () => {
+    const { ring, bell } = app()
+    const due: BellAlarm = { id: 'due-1', topic: 'due', kind: 'important', at: at(15).getTime() }
+    expect((await ring(due))[0]).toMatchObject({ title: 'Пора: due', options: { data: { url: '/#/due' }, tag: '/due' } })
+    await bell.savePrefs({ off: ['due'] })
+    expect(await ring(due)).toEqual([null])
+  })
+
+  it('важный отзвонил — регулярное о том же сегодня снимается', async () => {
+    const { ring, bell, world, last } = app()
+    world.moments = [{ topic: 'due', at: at(16) }]
+    await bell.replan()
+    vi.setSystemTime(at(16))
+    const due = last().find(({ topic }) => topic === 'due')
+    if (!due) throw new Error('момента нет')
+    await ring(due)
+    // Повод у приложения кончился, а сказанное сегодня — помнится.
+    world.moments = []
+    await bell.replan()
+    expect(last()[0]?.id).toBe('day-2026-12-24')
+  })
+
+  it('«Проверить» — отвечает, но дня не отмечает и плана не трогает', async () => {
+    const { ring, settings, plans } = app()
+    const [notice] = await ring({ id: 'test-1', topic: 'test', kind: 'important', at: at(15).getTime() })
+    expect(notice?.title).toBe('Проверка: звонок дошёл')
+    expect(notice?.options?.body).toContain('День пуст')
+    expect(settings.data.has(DAY_KEYS.loud)).toBe(false)
+    expect(plans).toEqual([])
+  })
+})
+
+describe('браузер разбудил — запасной путь', () => {
+  it('звонок в порядке — молчит и ждёт своего часа', async () => {
+    const { reminders, registration, shown, last } = app()
+    expect(await reminders.remind(registration, { now: at(15) })).toBe('nothing')
+    expect(shown).toEqual([])
+    expect(last()[0]?.id).toBe(`day-${DAY}`)
+    expect((await reminders.readWakes())[0]).toMatchObject({ bell: 'waits' })
+  })
+
+  it('сервер плана не принял — напоминает браузер, и звонка о том же уже не будет', async () => {
+    const { reminders, registration, shown, world, last } = app()
+    world.answer = 'later'
+    expect(await reminders.remind(registration, { now: at(15) })).toBe('shown')
+    expect(shown.map(({ title }) => title)).toEqual(['День пуст'])
+    expect(last()[0]?.id).toBe('day-2026-12-24')
+  })
+
+  it('звонок пропал — прежний путь, пока человек не откроет приложение', async () => {
+    const { bell, reminders, registration, shown, settings } = app()
+    await bell.replan()
+    vi.setSystemTime(at(11, 0, 24))
+    expect(await reminders.remind(registration)).toBe('shown')
+    expect(shown).toHaveLength(1)
+    vi.setSystemTime(at(11, 0, 25))
+    expect(await reminders.remind(registration)).toBe('shown')
+
+    await bell.replan('page')
+    expect(settings.data.get(BELL_KEYS.missed)).toBe(false)
+    vi.setSystemTime(at(11, 0, 26))
+    expect(await reminders.remind(registration)).toBe('nothing')
+  })
+
+  it('пропавший важный момент называет браузер — один раз', async () => {
+    const { bell, reminders, registration, shown, world } = app({ topics: [{ topic: 'due', label: 'Пора' }] })
+    for (let i = 0; i < 20; i += 1) world.filled.add(addDays(DAY, i))
+    world.moments = [{ topic: 'due', at: at(16) }]
+    world.filled.add(DAY)
+    await bell.replan()
+    vi.setSystemTime(at(19))
+    expect(await reminders.remind(registration)).toBe('shown')
+    expect(shown.map(({ title }) => title)).toEqual(['Пора: due'])
+    vi.setSystemTime(at(20))
+    await reminders.remind(registration)
+    expect(shown).toHaveLength(1)
+  })
+
+  it('регулярное и важное об одном — браузер говорит один раз', async () => {
+    const { bell, reminders, registration, shown, world } = app()
+    world.moments = [{ topic: 'due', at: at(16) }]
+    await bell.replan()
+    vi.setSystemTime(at(19))
+    await reminders.remind(registration)
+    expect(shown.map(({ title }) => title)).toEqual(['День пуст'])
+  })
+
+  it('звук — вне тихих часов человека, а не по прежнему окну', async () => {
+    const { reminders, registration, world, settings } = app()
+    world.answer = 'rejected'
+    settings.data.set('reminderWindow', { from: 12, to: 13 })
+    expect(await reminders.remind(registration, { now: at(21) })).toBe('shown')
+    settings.data.delete(DAY_KEYS.loud)
+    expect(await reminders.remind(registration, { now: at(23) })).toBe('quiet')
+  })
+})
+
+describe('тишина и пояс', () => {
+  it('бросил записывать: в плане зов только до третьего пустого дня, дальше молчание до новой записи', async () => {
+    let lastEntry = '2026-12-22'
+    const { bell, plans } = app({
+      extra: () => [
+        { notice: { title: 'Не записано', body: '' }, tag: 'log', target: '/', loudKey: 'l', quietKey: 'q', lastEntry },
+      ],
+    })
+    const asked = () => plans.at(-1)?.alarms.flatMap(({ id }) => (id.startsWith('log-') ? [id.slice(4)] : []))
+    await bell.replan()
+    expect(asked()).toEqual(['2026-12-23', '2026-12-24', '2026-12-25'])
+    lastEntry = '2026-12-01'
+    await bell.replan()
+    expect(asked()).toEqual([])
+    lastEntry = '2026-12-23'
+    await bell.replan()
+    expect(asked()).toEqual(['2026-12-23', '2026-12-24', '2026-12-25', '2026-12-26'])
+  })
+
+  it('пояс сменился — тот же час, но по новым часам', async () => {
+    try {
+      vi.stubEnv('TZ', 'Europe/Moscow')
+      vi.setSystemTime(new Date('2026-12-23T09:00:00Z'))
+      const { bell, last } = app()
+      await bell.replan()
+      expect(new Date(last()[0]?.at ?? 0).toISOString()).toBe('2026-12-23T17:00:00.000Z')
+      vi.stubEnv('TZ', 'Asia/Tbilisi')
+      await bell.replan()
+      expect(new Date(last()[0]?.at ?? 0).toISOString()).toBe('2026-12-23T16:00:00.000Z')
+      expect(last().filter(({ id }) => id === `day-${DAY}`)).toHaveLength(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('важный, сказанный прежним путём, из плана уходит — звонок не повторит', async () => {
+    const { bell, world, reminders, registration, shown, last, settings } = app()
+    world.moments = [{ topic: 'due', at: at(16) }]
+    world.filled.add(DAY)
+    await bell.replan()
+    vi.setSystemTime(at(19))
+    settings.data.set(BELL_KEYS.missed, true)
+    await reminders.remind(registration)
+    expect(shown.filter(({ title }) => title === 'Пора: due')).toHaveLength(1)
+    expect(last().some(({ topic }) => topic === 'due')).toBe(false)
+  })
+})
+
+describe('подключение', () => {
+  it('демо — звонка нет: сервер не зовётся, напоминания прежние', async () => {
+    const zvonok = new Proxy({}, { get: () => () => { throw new Error('сервер позван') } }) as never
+    const db = { demo: true, name: 'polka-demo', onChange: () => () => undefined, changedOutside: () => undefined }
+    const reminders = createReminders(
+      memory(),
+      { topics: () => Promise.resolve([]), idle: { title: '', body: '', tag: 'day', target: '/' } },
+      { zvonok, db, time: '20:00', topics: [], idle: { title: '', body: '', target: '/' } },
+    )
+    expect(reminders.bell).toBeNull()
+    await reminders.ring.onRing({ at: 0, alarms: [], shown: 'idle' })
+    expect(await reminders.ring.notice('day', dayAlarm())).toBeNull()
+  })
+
+  it('без «Звонка» — прежнее: звонка нет, темы не фильтруются, окно — своё', async () => {
+    const settings = memory()
+    settings.data.set(BELL_KEYS.off, ['day'])
+    const shown: string[] = []
+    const reminders = createReminders(settings, {
+      topics: () =>
+        Promise.resolve([
+          { notice: { title: 'День пуст', body: '' }, tag: 'day', target: '/', loudKey: 'l', quietKey: 'q' },
+        ]),
+      idle: { title: '', body: '', tag: 'day', target: '/' },
+    })
+    const registration = {
+      scope: '/',
+      showNotification: (title: string) => Promise.resolve(void shown.push(title)),
+    } as unknown as ServiceWorkerRegistration
+    expect(reminders.bell).toBeNull()
+    expect(await reminders.remind(registration, { now: at(14) })).toBe('shown')
+    expect(await reminders.readWakes()).toEqual([{ at: at(14).toISOString(), result: 'shown' }])
+    expect(shown).toEqual(['День пуст'])
+  })
+
+  it('имя темы, которое сервер не примет, — ошибка сразу', () => {
+    expect(() => app({ topics: [{ topic: 'пора', label: 'Пора' }] })).toThrow('имя не подходит')
+    expect(() => app({ topics: [{ topic: 'test', label: 'Тест' }] })).toThrow('имя не подходит')
+  })
+
+  it('включение ставит план, выключение снимает', async () => {
+    const { reminders, world, plans, calls } = app()
+    world.status = 'off'
+    await reminders.bell?.enable()
+    expect(plans.length).toBeGreaterThan(0)
+    await reminders.bell?.disable()
+    expect(calls).toEqual(['enable', 'disable'])
+    expect(toDateStr(new Date())).toBe(DAY)
+  })
+})
+
+describe('страница', () => {
+  it('план пересчитывается при открытии и после правки', async () => {
+    vi.useRealTimers()
+    vi.useFakeTimers()
+    vi.setSystemTime(at(15))
+    const target = new EventTarget()
+    vi.stubGlobal('window', target)
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+    vi.stubGlobal('BroadcastChannel', undefined)
+    try {
+      const { bell, plans, listeners, world, last } = app()
+      const stop = bell.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(plans).toHaveLength(1)
+
+      world.filled.add(DAY)
+      for (const listener of listeners) listener({ store: 'sessions' })
+      for (const listener of listeners) listener({ store: 'sessions' })
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(plans).toHaveLength(2)
+      expect(last()[0]?.id).toBe('day-2026-12-24')
+
+      stop()
+      expect(listeners.size).toBe(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

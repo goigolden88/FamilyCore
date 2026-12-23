@@ -417,6 +417,14 @@ export function createDb<R extends StoreMap>(
     }
   }
 
+  /**
+   * Записи пришли не через это соединение: их принёс работник, пока экран был
+   * открыт (Я-51). База общая и уже новая — экранам остаётся перечитать.
+   */
+  function changedOutside(store: string): void {
+    if ((SYNCED as readonly string[]).includes(store)) announce({ store: store as S_, origin: 'remote', count: 1 })
+  }
+
   function announce(event: ChangeEvent<R>): void {
     for (const listener of changeListeners) {
       // Упавший слушатель не должен ронять запись: она уже прошла.
@@ -922,6 +930,7 @@ export function createDb<R extends StoreMap>(
     listDirty,
     clearDirty,
     onChange,
+    changedOutside,
     exportAll,
     importAll,
     parseSnapshot,
