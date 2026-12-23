@@ -76,8 +76,11 @@ export type BellSetup = {
   idle: MomentNotice
   /** Важные моменты; нет — только регулярное. */
   important?: {
-    /** Ближайшие и прошедшие за двое суток, повод которых ещё в силе. */
-    list: (now: Date) => Promise<readonly Moment[]>
+    /**
+     * Ближайшие и прошедшие за двое суток, повод которых ещё в силе. `time` —
+     * час, выбранный человеком: моменту без своего часа — `atTime(day, time)`.
+     */
+    list: (now: Date, time: string) => Promise<readonly Moment[]>
     /** Что показать по теме — по нынешним данным. Null — повода уже нет. */
     notice: (topic: string, now: Date) => Promise<MomentNotice | null>
   }
@@ -162,9 +165,10 @@ export function regularTime({ time, quiet }: Pick<BellPrefs, 'time' | 'quiet'>):
   return isQuiet(Number(time.slice(0, 2)), quiet) ? clock(quiet.to) : time
 }
 
-function momentOf(day: DateStr, time: string): number {
+/** День и «ЧЧ:ММ» по часам этого устройства. */
+export function atTime(day: DateStr, time: string): Date {
   const [year, month, date] = day.split('-').map(Number) as [number, number, number]
-  return new Date(year, month - 1, date, Number(time.slice(0, 2)), Number(time.slice(3))).getTime()
+  return new Date(year, month - 1, date, Number(time.slice(0, 2)), Number(time.slice(3)))
 }
 
 /** Момент после тихих часов: раньше их конца сервер не позвонит. */
@@ -265,7 +269,8 @@ export function createBell(
       (at > now.getTime() - LIFE && !(id in rung) && before.alarms.some((old) => old.id === id && old.at === at))
 
     const alarms = new Map<string, BellAlarm>()
-    for (const { topic, at, kind } of (await important?.list(now)) ?? []) {
+    const time = regularTime(prefs)
+    for (const { topic, at, kind } of (await important?.list(now, time)) ?? []) {
       // Два повода одной темы в одну минуту — один звонок: текст составит приложение.
       const id = `${topic}-${Math.floor(at.getTime() / 60_000)}`
       const alarm: BellAlarm = { id, topic, kind: kind ?? 'important', at: at.getTime() }
@@ -273,7 +278,6 @@ export function createBell(
     }
     const told = new Set([...alarms.values()].map(({ topic, at }) => `${topic} ${toDateStr(new Date(at))}`))
 
-    const time = regularTime(prefs)
     const first = toDateStr(now)
     for (let i = 0; i < PLAN_DAYS; i += 1) {
       const day = addDays(first, i)
@@ -282,7 +286,7 @@ export function createBell(
         if (!notice || (sameAs !== undefined && told.has(`${sameAs} ${day}`))) continue
         // Сегодня уже сказано — пробуждением браузера или прежним звонком.
         if (i === 0 && (await settings.get<string>(loudKey)) === day) continue
-        const alarm: BellAlarm = { id: `${tag}-${day}`, topic: tag, kind: 'regular', at: momentOf(day, time) }
+        const alarm: BellAlarm = { id: `${tag}-${day}`, topic: tag, kind: 'regular', at: atTime(day, time).getTime() }
         if (ahead(alarm)) alarms.set(alarm.id, alarm)
       }
     }

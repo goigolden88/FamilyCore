@@ -3,6 +3,7 @@ import type { KeyValue } from './core/db.ts'
 import { addDays, toDateStr } from './core/dates.ts'
 import {
   afterQuiet,
+  atTime,
   BELL_KEYS,
   isMissed,
   isQuiet,
@@ -48,7 +49,7 @@ type World = {
 }
 
 /** Приложение со звонком: тема дня, важные моменты, сервер-подделка и показанное. */
-function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: (day: string) => Topic[] } = {}) {
+function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: (day: string) => Topic[]; ringing?: (on: boolean) => void } = {}) {
   const world: World = { filled: new Set(), moments: [], answer: 'sent', status: 'on' }
   const plans: { alarms: BellAlarm[]; quiet: unknown }[] = []
   const calls: string[] = []
@@ -60,12 +61,13 @@ function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: 
     showNotification: (title: string, options: NotificationOptions) => Promise.resolve(void shown.push({ title, options })),
   } as unknown as ServiceWorkerRegistration
 
-  const { extra, ...setup } = over
+  const { extra, ringing: heard, ...setup } = over
   const reminders = createReminders(
     settings,
     {
-      topics: (day) =>
-        Promise.resolve([
+      topics: (day, ringing) => {
+        heard?.(ringing)
+        return Promise.resolve([
           {
             notice: world.filled.has(day) ? null : { title: 'День пуст', body: 'Запиши' },
             tag: 'day',
@@ -75,7 +77,8 @@ function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: 
             sameAs: 'due',
           },
           ...(extra?.(day) ?? []),
-        ]),
+        ])
+      },
       idle: { title: 'Не о чем', body: 'Проверка руками', tag: 'day', target: '/' },
     },
     {
@@ -437,6 +440,25 @@ describe('тишина и пояс', () => {
     lastEntry = '2026-12-23'
     await bell.replan()
     expect(asked()).toEqual(['2026-12-23', '2026-12-24', '2026-12-25', '2026-12-26'])
+  })
+
+  it('момент без своего часа — в час человека; тема знает, что звонок включён', async () => {
+    const asked: boolean[] = []
+    const { bell, last, world, reminders, registration } = app({
+      extra: () => [],
+      important: {
+        list: (_, time) => Promise.resolve([{ topic: 'due', at: atTime('2026-12-25', time) }]),
+        notice: () => Promise.resolve(null),
+      },
+      ringing: (on) => asked.push(on),
+    })
+    await bell.savePrefs({ time: '18:30' })
+    expect(last().find(({ topic }) => topic === 'due')?.at).toBe(at(18, 30, 25).getTime())
+    expect(new Set(asked)).toEqual(new Set([true]))
+    asked.length = 0
+    world.status = 'off'
+    await reminders.remind(registration)
+    expect(asked).toEqual([false])
   })
 
   it('пояс сменился — тот же час, но по новым часам', async () => {

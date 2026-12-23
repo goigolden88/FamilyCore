@@ -120,8 +120,12 @@ export function settleTopics(topics: readonly Topic[], day: DateStr): Topic[] {
 
 /** Что даёт приложение: свои темы на день и текст «напоминать не о чем». */
 export type ReminderRules = {
-  /** Темы на день `day` — по своим данным и своим правилам (у «Трапезы» — Р-30 «Трапезы»). */
-  topics: (day: string) => Promise<Topic[]>
+  /**
+   * Темы на день `day` — по своим данным и своим правилам (у «Трапезы» — Р-30
+   * «Трапезы»). `ringing` — звонок включён: он приходит точно в свой день,
+   * поэтому тема вправе звать не каждый день, а, скажем, на седьмой (Я-51).
+   */
+  topics: (day: string, ringing: boolean) => Promise<Topic[]>
   /** Уведомление «Проверить сейчас», когда напоминать не о чем: оно доказывает, что уведомления доходят. */
   idle: Notice
 }
@@ -301,7 +305,12 @@ export async function disableReminders(): Promise<void> {
  * (`remind`) и «Настройки» (остальное).
  */
 export function createReminders(settings: KeyValue, rules: ReminderRules, setup?: BellSetup) {
-  const settled = { topics: async (day: DateStr) => settleTopics(await rules.topics(day), day) }
+  const settled = {
+    async topics(day: DateStr): Promise<Topic[]> {
+      const ringing = bell !== null && (await bell.status()) === 'on'
+      return settleTopics(await rules.topics(day, ringing), day)
+    },
+  }
   // Демо сервера не касается: план выдуманного лёг бы поверх настоящего (Я-51).
   const bell: Bell | null =
     setup && !setup.db.demo
