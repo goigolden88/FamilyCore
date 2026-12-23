@@ -96,6 +96,23 @@ describe('связанное', () => {
     expect(session?.along.map((each) => each.id)).toEqual(['b', 'k'])
   })
 
+  it('связанное — со всем, что ушло тем же нажатием: трату удалили раньше, комнату со всеми остальными — позже', () => {
+    const found = list({
+      books: [kinds.book('b', 9_000, gone)],
+      sessions: [
+        kinds.session('раньше', 0, { ...gone, bookId: 'b' }),
+        kinds.session('с книгой 1', 9_000, { ...gone, bookId: 'b' }),
+        kinds.session('с книгой 2', 9_100, { ...gone, bookId: 'b' }),
+        kinds.session('чужой', 30_000, gone),
+      ],
+    })
+    const early = found.list.find((each) => each.records[0]?.id === 'раньше')
+    expect(early?.records).toHaveLength(1)
+    expect(early?.along.map((each) => each.id)).toEqual(['b', 'с книгой 1', 'с книгой 2'])
+    // А книга удалённое до неё не тянет: его удалили отдельно и нарочно.
+    expect(found.list.find((each) => each.records[0]?.id === 'b')?.along).toEqual([])
+  })
+
   it('живое и чужое не тянется', () => {
     const [session] = list({ ...data, books: [kinds.book('b', 9_000, { shelfId: 'k' })] }).list
     expect(session?.along).toEqual([])

@@ -37,7 +37,8 @@ export type Deletion = {
   records: DeletedRecord[]
   /**
    * Удалённое другим разом, на что ссылается вернувшееся: без маршрута поездки
-   * не видно. Возвращается вместе — и называется до нажатия.
+   * не видно. Возвращается вместе — и называется до нажатия. Тоже целым
+   * действием: комната без остальных своих трат показала бы чужой баланс.
    */
   along: DeletedRecord[]
 }
@@ -156,7 +157,25 @@ export function deletions<R extends StoreMap>(
     })
   }
 
-  /** На что ссылаются — и на что ссылаются те. Кольцо не страшно: пройденное помнится. */
+  found.sort((a, b) => (a.record.updatedAt < b.record.updatedAt ? 1 : a.record.updatedAt > b.record.updatedAt ? -1 : 0))
+
+  /** Действия по порядку и действие каждой записи. */
+  const actions: Found[][] = []
+  const actionOf = new Map<Found, Found[]>()
+  for (let start = 0; start < found.length; ) {
+    let end = start + 1
+    while (end < found.length && gap(found[end - 1], found[end]) <= ONE_ACTION_MS) end += 1
+    // Справочник раньше записей, внутри — по id: он растёт со временем создания.
+    const action = found.slice(start, end).sort((a, b) => a.order - b.order || (a.record.id < b.record.id ? -1 : 1))
+    actions.push(action)
+    for (const each of action) actionOf.set(each, action)
+    start = end
+  }
+
+  /**
+   * На что ссылаются — и на что ссылаются те; каждое — со всем, что ушло тем же
+   * нажатием. Кольцо не страшно: пройденное помнится.
+   */
   function linked(group: readonly Found[]): Found[] {
     const seen = new Set(group)
     const queue = [...group]
@@ -165,29 +184,23 @@ export function deletions<R extends StoreMap>(
       for (const text of stringsOf(each.record, skip)) {
         const target = byId.get(text)
         if (!target || seen.has(target) || titleOf(target) === null) continue
-        seen.add(target)
-        out.push(target)
-        queue.push(target)
+        for (const one of actionOf.get(target) ?? [target]) {
+          if (seen.has(one) || titleOf(one) === null) continue
+          seen.add(one)
+          out.push(one)
+          queue.push(one)
+        }
       }
     }
     return out
   }
 
-  found.sort((a, b) => (a.record.updatedAt < b.record.updatedAt ? 1 : a.record.updatedAt > b.record.updatedAt ? -1 : 0))
-
   const list: Deletion[] = []
-  for (let start = 0; start < found.length; ) {
-    let end = start + 1
-    while (end < found.length && gap(found[end - 1], found[end]) <= ONE_ACTION_MS) end += 1
-    // Справочник раньше записей, внутри — по id: он растёт со временем создания.
-    const group = found
-      .slice(start, end)
-      .sort((a, b) => a.order - b.order || (a.record.id < b.record.id ? -1 : 1))
-      .filter((each) => titleOf(each) !== null)
-    const at = found[start]?.record.updatedAt ?? ''
-    start = end
+  for (const action of actions) {
+    const group = action.filter((each) => titleOf(each) !== null)
     if (group.length === 0) continue
     if (list.length === limit) return { list, more: true }
+    const at = action.reduce((last, each) => (each.record.updatedAt > last ? each.record.updatedAt : last), '')
     list.push({ at, records: rowsOf(group), along: rowsOf(linked(group)) })
   }
   return { list, more: false }
