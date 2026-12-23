@@ -29,6 +29,7 @@
 
 import { nowIso, stampAfter, today } from './dates.ts'
 import { demoDbName, isDemo } from './demo.ts'
+import { sortKeys } from './layout.ts'
 import { checkConfig } from './model.ts'
 import type { AppConfig, Base, Migration, StoreMap, StoreOf } from './model.ts'
 
@@ -154,6 +155,28 @@ export function checkSnapshotVersion(
  * от базы (Я-55).
  */
 const WORKS_FROM = 'worksFrom'
+
+// ─── Чья версия победит ────────────────────────────────────────────────────
+
+/** Чья версия остаётся при равном `updatedAt`: здешняя или с сервера (Я-53). */
+export type Ties = 'local' | 'server'
+
+/**
+ * Побеждает ли пришедшая с сервера версия лежащую: поздняя, а при равном
+ * времени — серверная (Я-53).
+ *
+ * «При ничьей оставить своё» — не правило, а развод: каждое устройство держит
+ * своё и на каждом обмене переписывает файл соседа. Какая из двух лучше,
+ * по записи не узнать, а сервер один на всех — на его версии и сходятся.
+ * Кроме одного: живая против удалённой — остаётся живая. Лишнее удаляют ещё
+ * раз, а о пропавшей правке никто не узнает.
+ */
+function serverWins(incoming: Base, current: Base): boolean {
+  if (incoming.updatedAt !== current.updatedAt) return incoming.updatedAt > current.updatedAt
+  if (!incoming.deleted !== !current.deleted) return !incoming.deleted
+  // Текст — как в файле репозитория: порядок ключей у записи свой на каждом устройстве.
+  return JSON.stringify(sortKeys(incoming)) !== JSON.stringify(sortKeys(current))
+}
 
 // ─── Постоянное хранилище ──────────────────────────────────────────────────
 
@@ -702,8 +725,8 @@ export function createDb<R extends StoreMap>(
    * её в одном месте надёжнее, чем в трёх похожих функциях.
    *
    * То, что уже лежит в базе, читается **той же транзакцией**, что и пишет:
-   * правке оно нужно для времени (`stampAfter`), слиянию (`newerOnly`) — чтобы
-   * решить, чья версия новее. Между чтением и записью двумя транзакциями
+   * правке оно нужно для времени (`stampAfter`), слиянию (`wins`) — чтобы
+   * решить, чья версия останется. Между чтением и записью двумя транзакциями
    * успевала проскочить правка человека — и терялась.
    *
    * Возвращает записанное; пачка пишется целиком или никак.
@@ -712,7 +735,7 @@ export function createDb<R extends StoreMap>(
     store: S,
     records: readonly R[S][],
     origin: Origin,
-    newerOnly = false,
+    wins?: (incoming: R[S], current: R[S]) => boolean,
   ): Promise<R[S][]> {
     if (records.length === 0) return []
 
@@ -732,22 +755,22 @@ export function createDb<R extends StoreMap>(
 
     const saved: R[S][] = []
     try {
-      /** Время лежащей версии по id. Обновляется по ходу: запись бывает в пачке дважды. */
-      const stamps = new Map<string, string>()
-      if (touch || newerOnly) {
+      /** Лежащие версии по id. Обновляются по ходу: запись бывает в пачке дважды. */
+      const lying = new Map<string, R[S]>()
+      if (touch || wins) {
         const present = await Promise.all(
           records.map((record) => req<R[S] | undefined>(target.get(record.id))),
         )
-        for (const record of present) if (record) stamps.set(record.id, record.updatedAt)
+        for (const record of present) if (record) lying.set(record.id, record)
       }
 
       for (const record of records) {
-        const was = stamps.get(record.id)
-        if (newerOnly && was !== undefined && record.updatedAt <= was) continue
-        const next = touch ? ({ ...record, updatedAt: stampAfter(was, now) } as R[S]) : record
+        const was = lying.get(record.id)
+        if (wins && was && !wins(record, was)) continue
+        const next = touch ? ({ ...record, updatedAt: stampAfter(was?.updatedAt, now) } as R[S]) : record
         target.put(next)
         dirty?.put({ store, id: next.id, at: next.updatedAt } satisfies DirtyRef<R>)
-        stamps.set(next.id, next.updatedAt)
+        lying.set(next.id, next)
         saved.push(next)
       }
     } catch (error) {
@@ -854,14 +877,21 @@ export function createDb<R extends StoreMap>(
    * иначе запись с телефона затирает запись с компа. Сравнивает `write` —
    * той же транзакцией, что пишет.
    *
+   * Время равно, содержимое разное — остаётся здешнее: начальные категории
+   * и повторы с давним неподвижным временем приложение предлагает снова
+   * и снова. Обмен передаёт `ties: 'server'` — ничью решает сервер
+   * (`serverWins`), иначе устройства не сходятся.
+   *
    * Возвращает, сколько записей действительно применилось.
    */
   async function merge<S extends S_>(
     store: S,
     incoming: readonly R[S][],
     origin: Exclude<Origin, 'local'>,
+    ties: Ties = 'local',
   ): Promise<number> {
-    return (await write(store, incoming, origin, true)).length
+    const newer = (record: R[S], current: R[S]) => record.updatedAt > current.updatedAt
+    return (await write(store, incoming, origin, ties === 'server' ? serverWins : newer)).length
   }
 
   // ─── Очередь изменений ───────────────────────────────────────────────────

@@ -375,16 +375,42 @@ describe('слияние по updatedAt', () => {
     expect((await db.get('shelves', 'i1'))?.name).toBe('Шахматы')
   })
 
-  it('ровно то же время не применяется — своё остаётся своим', async () => {
-    await db.putRemote('shelves', [item('i1', { name: 'Шахматы', updatedAt: T2 })])
-    const applied = await db.merge(
-      'shelves',
-      [item('i1', { name: 'Чтение', updatedAt: T2 })],
-      'remote',
-    )
+  describe('ровно то же время — Я-53', () => {
+    const a = item('i1', { name: 'Шахматы', updatedAt: T2 })
+    const b = item('i1', { name: 'Чтение', updatedAt: T2 })
+    const gone = item('i1', { name: 'Яхта', updatedAt: T2, deleted: true })
 
-    expect(applied).toBe(0)
-    expect((await db.get('shelves', 'i1'))?.name).toBe('Шахматы')
+    /** Что останется, если лежит первая, а с сервера пришла вторая. */
+    async function left(lying: Shelf, incoming: Shelf): Promise<Shelf | undefined> {
+      await db.putRemote('shelves', [lying])
+      await db.merge('shelves', [incoming], 'remote', 'server')
+      return db.get('shelves', 'i1')
+    }
+
+    it('обмен берёт версию сервера — она одна на всех', async () => {
+      expect((await left(a, b))?.name).toBe('Чтение')
+      expect((await left(b, a))?.name).toBe('Шахматы')
+    })
+
+    it('живая против удалённой — остаётся живая', async () => {
+      expect((await left(gone, a))?.name).toBe('Шахматы')
+      expect((await left(a, gone))?.name).toBe('Шахматы')
+    })
+
+    it('та же версия с другим порядком ключей — не изменение', async () => {
+      await db.putRemote('shelves', [a])
+      const same = { order: a.order, name: a.name, updatedAt: a.updatedAt, id: a.id }
+      expect(await db.merge('shelves', [same], 'remote', 'server')).toBe(0)
+    })
+
+    it('из файла и из начального набора — остаётся здешняя, и в очередь ничего не встаёт', async () => {
+      for (const [lying, incoming] of [[a, b], [b, a]] as const) {
+        await db.putRemote('shelves', [lying])
+        expect(await db.merge('shelves', [incoming], 'imported')).toBe(0)
+        expect((await db.get('shelves', 'i1'))?.name).toBe(lying.name)
+      }
+      expect(await db.listDirty()).toEqual([])
+    })
   })
 
   it('незнакомая запись добавляется', async () => {
@@ -476,7 +502,8 @@ describe('часы другого устройства впереди', () => {
     await db.putRemote('shelves', [theirs])
 
     const saved = await db.put('shelves', { ...theirs, name: 'Исправлено' })
-    expect(saved.updatedAt).toBe('2026-12-23T14:00:00.001Z')
+    // Позже — но не больше чем на секунду и не ровно на миллисекунду (ничья двух устройств).
+    expect(saved.updatedAt > AHEAD && saved.updatedAt <= '2026-12-23T14:00:01.000Z').toBe(true)
     expect((await db.listDirty()).map((ref) => ref.at)).toEqual([saved.updatedAt])
 
     expect(await db.merge('shelves', [theirs], 'remote')).toBe(0)

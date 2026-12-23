@@ -29,7 +29,7 @@
 import { nowIso, today } from './dates.ts'
 import type { DateStr } from './dates.ts'
 import { family } from './db.ts'
-import type { Db, DirtyRef, StoreData } from './db.ts'
+import type { Db, DirtyRef, StoreData, Ties } from './db.ts'
 import { GitHubError, blobSha, createClient, parseRepo } from './github.ts'
 import type { Client, RepoInfo } from './github.ts'
 import { META_PATH, README_PATH, createLayout, parseFile } from './layout.ts'
@@ -154,7 +154,11 @@ export type SyncResult = {
  */
 export type Ports<R extends StoreMap = StoreMap> = {
   readAll: () => Promise<StoreData<R>>
-  merge: (store: StoreOf<R>, records: readonly { id: string; updatedAt: string }[]) => Promise<number>
+  merge: (
+    store: StoreOf<R>,
+    records: readonly { id: string; updatedAt: string }[],
+    ties: Ties,
+  ) => Promise<number>
   listDirty: () => Promise<DirtyRef<R>[]>
   clearDirty: (refs: readonly DirtyRef<R>[]) => Promise<void>
   remembered: () => Promise<ShaByPath>
@@ -370,9 +374,14 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     // имени репозитория остаётся прежним, а давний `meta.json` одной версии
     // у двух приложений побайтно одинаков. Лежит ровно наш — проверять нечего.
     const remoteMeta = tree[META_PATH]
+    // Равное время решает сервер, только если он в нашей версии. Миграция
+    // могла дописать поле, не трогая `updatedAt`: в файле прежней версии —
+    // та же запись без него, и принять её значило бы миграцию откатить.
+    let ties: Ties = remoteMeta === undefined ? 'local' : 'server'
     if (remoteMeta !== undefined && remoteMeta !== (await blobSha(layout.metaFile().content))) {
       const version = layout.parseMeta(await api.blob(remoteMeta))
       checkRemoteVersion(version)
+      if (version !== config.schemaVersion) ties = 'local'
     }
 
     let pulled = 0
@@ -381,7 +390,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       const store = layout.storeOf(path)
       if (store === null) continue
       const records = parseFile(path, await api.blob(tree[path] as string))
-      pulled += await ports.merge(store, records)
+      pulled += await ports.merge(store, records, ties)
     }
 
     // ── Своё наружу ──
@@ -504,7 +513,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       // Тип записи здесь не проверить: файл пришёл с сервера, и всё, что о нём
       // известно, — `id` и `updatedAt`, на которых держится слияние. Тот же
       // уровень доверия, что у файла-слепка.
-      merge: (store: S_, records) => db.merge(store, records as never, 'remote'),
+      merge: (store: S_, records, ties) => db.merge(store, records as never, 'remote', ties),
 
       listDirty: () => db.listDirty(),
       clearDirty: (refs) => db.clearDirty(refs),
