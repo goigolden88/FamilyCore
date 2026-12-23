@@ -63,7 +63,7 @@ export function ReminderSettings({
   button = 'Включить напоминания',
 }: {
   reminders: Reminders
-  /** О чём и когда напоминает приложение — пока выключено, это ответ на «зачем включать». */
+  /** О чём и когда напоминает приложение. Видно всегда: пока выключено — это ответ на «зачем включать». */
   about: string
   button?: string
 }) {
@@ -157,9 +157,11 @@ export function ReminderSettings({
       {state && status !== undefined && (
         <>
           <p className="muted">
-            {prefs ? about : status === 'off' ? about : STATUS_TEXT[status]}
+            {about}
             {bell && status === 'off' && ' В выбранный час телефон разбудит сервер: он знает только время, записи остаются здесь.'}
           </p>
+
+          {!prefs && status !== 'off' && <p className="muted">{STATUS_TEXT[status]}</p>}
 
           {prefs && !state.connected && (
             <p className="muted">Сервер звонков пока не ответил — до связи напоминает браузер, примерно раз в сутки.</p>
