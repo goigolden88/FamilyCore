@@ -366,7 +366,7 @@ export function createReminders(settings: KeyValue, rules: ReminderRules, setup?
 
   /** Со звонком часы человека — одни: звук там, где не тихо. */
   async function soundWindow(): Promise<ReminderWindow> {
-    const own = await bell?.status().catch(() => 'off')
+    const own = await bell?.status()
     if (!bell || own !== 'on') return parseWindow(await settings.get<unknown>(WINDOW))
     const { quiet } = await bell.readPrefs()
     return { from: quiet.to, to: quiet.from }
@@ -454,7 +454,8 @@ export function createReminders(settings: KeyValue, rules: ReminderRules, setup?
   /** Звонок — главным, пробуждение браузера — запасным: оно включается, где дают. */
   async function enable(): Promise<ReminderStatus> {
     if (!bell) return enableReminders()
-    const answer = await bell.enable()
+    // База «Звонка» не открылась — остаётся браузер.
+    const answer = await bell.enable().catch(() => 'unsupported' as const)
     if (answer === 'denied' || answer === 'off') return answer
     const spare = await enableReminders()
     return answer === 'unsupported' ? spare : 'on'

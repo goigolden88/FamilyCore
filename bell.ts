@@ -1,8 +1,8 @@
 /**
  * Напоминания по звонку сервера-будильника (Я-51).
  *
- * Сервер — отдельный репозиторий `Zvonok`: знает адрес доставки, время и имя
- * темы, ни текстов, ни данных. Клиент к нему приложение собирает само и отдаёт
+ * Сервер — отдельный репозиторий `Zvonok`: знает адрес доставки, время и
+ * условное имя темы (`t1`), ни текстов, ни данных. Клиент к нему приложение собирает само и отдаёт
  * сюда готовым объектом: ядро свой подмодуль не заводит и пакетов не тянет,
  * поэтому `BellClient` ниже описан по полям, а не ввозится.
  *
@@ -52,7 +52,11 @@ export type BellDb = {
   changedOutside(store: string): void
 }
 
-/** Важный момент: когда разбудить и по какой теме. Текст составляется, когда звонок пришёл. */
+/**
+ * Важный момент: когда разбудить и по какой теме. Текст составляется, когда
+ * звонок пришёл. Тема звонит раз в день: несколько поводов дня называет один
+ * текст, а повод со своим часом в тот же день — это своя тема.
+ */
 export type Moment = {
   topic: string
   at: Date
@@ -69,7 +73,9 @@ export type BellSetup = {
   time: string
   /**
    * Все темы для выключателей: `topic` — `tag` регулярной темы или `topic`
-   * важного момента. Латиница, цифры, `_ . : -`; после выпуска не меняется.
+   * важного момента. Имя уходит на сервер вместе с датами, поэтому условное —
+   * `t1`, `t2`…: названная по делу тема сообщала бы, например, о болезни.
+   * После выпуска не меняется.
    */
   topics: readonly { topic: string; label: string }[]
   /** Повода уже нет, а Chrome требует уведомления на каждый пуш: полезная строка, без звука. */
@@ -121,6 +127,8 @@ const HOUR = 3_600_000
 export const PLAN_DAYS = 14
 /** Развод с соседними приложениями и повторы сервера: раньше звонок пропавшим не считается. */
 const GRACE = 2 * HOUR
+/** Развод с соседями может сдвинуть на столько — и вечерний окажется за началом тихих часов. */
+const SPREAD = HOUR
 /** Дольше важный момент не ждёт (столько же — у сервера). */
 const LIFE = 48 * HOUR
 /** Часы телефона могут отставать от сервера. */
@@ -131,9 +139,10 @@ const REFRESH_LIMIT = 8_000
 const QUIET_MS = 1_000
 /** Через сколько секунд звонит «Проверить». */
 export const TEST_SECONDS = 10
-/** Тема тестового звонка у «Звонка»; приложению её занимать нельзя. */
+/** Тема тестового звонка у «Звонка». */
 const TEST_TOPIC = 'test'
-const TOPIC_NAME = /^[\w.:-]{1,40}$/
+/** Условное имя: смысла темы серверу знать незачем. */
+const TOPIC_NAME = /^t\d{1,2}$/
 
 // ─── Расчёт ────────────────────────────────────────────────────────────────
 
@@ -187,7 +196,21 @@ export function isMissed(
   now: number,
   quiet: BellPrefs['quiet'],
 ): boolean {
-  return alarms.some((alarm) => !(alarm.id in rung) && afterQuiet(alarm.at, quiet) < now - GRACE)
+  // Сдвинутый в тихие часы придёт к их концу; остальным сдвиг покрывает запас.
+  const due = (at: number) => (isQuiet(new Date(at + SPREAD).getHours(), quiet) ? afterQuiet(at + SPREAD, quiet) : at)
+  return alarms.some((alarm) => !(alarm.id in rung) && due(afterQuiet(alarm.at, quiet)) < now - GRACE)
+}
+
+// Id будильника — от темы и дня, а не от минуты: сменили час или пояс — это
+// тот же звонок, и дважды он не прозвучит. Знак перед днём различает важный
+// момент и регулярное: `t2:2026-12-23` и `t1-2026-12-23`.
+const regularId = (topic: string, day: DateStr): string => `${topic}-${day}`
+const momentId = (topic: string, day: DateStr): string => `${topic}:${day}`
+const ID = /^(.+)([-:])(\d{4}-\d{2}-\d{2})$/
+
+function parseId(id: string): { topic: string; moment: boolean; day: DateStr } | null {
+  const [, topic, sign, day] = ID.exec(id) ?? []
+  return topic !== undefined && day !== undefined ? { topic, moment: sign === ':', day } : null
 }
 
 // ─── Звонок приложения ─────────────────────────────────────────────────────
@@ -206,10 +229,19 @@ export function createBell(
   record: (wake: Wake) => Promise<void>,
 ) {
   const { zvonok, db, important } = setup
-  for (const { topic } of setup.topics) {
-    // Сервер такое имя не примет, и звонков не было бы вовсе — молча.
-    if (!TOPIC_NAME.test(topic) || topic === TEST_TOPIC) throw new Error(`Тема напоминания «${topic}»: имя не подходит`)
+  const known = new Set(setup.topics.map(({ topic }) => topic))
+  for (const topic of known) {
+    if (!TOPIC_NAME.test(topic)) throw new Error(`Тема напоминания «${topic}»: имя не подходит, нужно «t1», «t2»…`)
   }
+
+  /** На сервер — только темы из списка: у остальных нет ни выключателя, ни условного имени. */
+  function checked(alarm: BellAlarm): BellAlarm {
+    if (!known.has(alarm.topic)) throw new Error(`Темы напоминания «${alarm.topic}» нет в списке topics`)
+    return alarm
+  }
+
+  /** База «Звонка» не открылась — звонка всё равно что нет: напоминает браузер. */
+  const status = () => zvonok.status().catch(() => 'off' as const)
 
   async function readPrefs(): Promise<BellPrefs> {
     const [time, quiet, off] = await Promise.all([
@@ -248,7 +280,10 @@ export function createBell(
   async function topics(day: DateStr): Promise<Topic[]> {
     const [{ off }, rung, all] = await Promise.all([readPrefs(), readRung(), rules.topics(day)])
     const told = new Set(
-      Object.entries(rung).flatMap(([id, at]) => (toDateStr(new Date(at)) === day ? [topicOf(id)] : [])),
+      Object.entries(rung).flatMap(([id, at]) => {
+        const own = parseId(id)
+        return own?.moment && toDateStr(new Date(at)) === day ? [own.topic] : []
+      }),
     )
     return all.filter(
       ({ tag, sameAs }) => !off.includes(tag) && !(sameAs !== undefined && !off.includes(sameAs) && told.has(sameAs)),
@@ -262,19 +297,27 @@ export function createBell(
    */
   async function buildPlan(now: Date): Promise<BellAlarm[]> {
     const [prefs, before, rung] = await Promise.all([readPrefs(), readPlan(), readRung()])
-    // Прошедшее — только если уже ждало: звонок может быть в пути. Остальное
-    // сервер не примет, а показалось бы оно с чужим звонком.
-    const ahead = ({ id, at }: BellAlarm) =>
-      at > now.getTime() ||
-      (at > now.getTime() - LIFE && !(id in rung) && before.alarms.some((old) => old.id === id && old.at === at))
+    /**
+     * Когда звонить на деле; null — не звонить. Прошедшее — только если уже
+     * ждало: звонок может быть в пути, а иначе показался бы с чужим. Час или
+     * пояс увели ждавший звонок в прошлое — остаётся на прежнем месте.
+     */
+    const settle = (id: string, at: number): number | null => {
+      if (id in rung) return null
+      if (at > now.getTime()) return at
+      const old = before.alarms.find((alarm) => alarm.id === id)
+      return old && old.at > now.getTime() - LIFE ? old.at : null
+    }
 
     const alarms = new Map<string, BellAlarm>()
     const time = regularTime(prefs)
-    for (const { topic, at, kind } of (await important?.list(now, time)) ?? []) {
-      // Два повода одной темы в одну минуту — один звонок: текст составит приложение.
-      const id = `${topic}-${Math.floor(at.getTime() / 60_000)}`
-      const alarm: BellAlarm = { id, topic, kind: kind ?? 'important', at: at.getTime() }
-      if (!prefs.off.includes(topic) && ahead(alarm)) alarms.set(id, alarm)
+    const moments = [...((await important?.list(now, time)) ?? [])].sort((a, b) => a.at.getTime() - b.at.getTime())
+    for (const { topic, at: date, kind } of moments) {
+      const id = momentId(topic, toDateStr(date))
+      const at = settle(id, date.getTime())
+      // Раз в день на тему: раньше всех — тот, что назовёт и остальные.
+      if (prefs.off.includes(topic) || alarms.has(id) || at === null) continue
+      alarms.set(id, checked({ id, topic, kind: kind ?? 'important', at }))
     }
     const told = new Set([...alarms.values()].map(({ topic, at }) => `${topic} ${toDateStr(new Date(at))}`))
 
@@ -286,8 +329,9 @@ export function createBell(
         if (!notice || (sameAs !== undefined && told.has(`${sameAs} ${day}`))) continue
         // Сегодня уже сказано — пробуждением браузера или прежним звонком.
         if (i === 0 && (await settings.get<string>(loudKey)) === day) continue
-        const alarm: BellAlarm = { id: `${tag}-${day}`, topic: tag, kind: 'regular', at: atTime(day, time).getTime() }
-        if (ahead(alarm)) alarms.set(alarm.id, alarm)
+        const id = regularId(tag, day)
+        const at = settle(id, atTime(day, time).getTime())
+        if (at !== null) alarms.set(id, checked({ id, topic: tag, kind: 'regular', at }))
       }
     }
     return [...alarms.values()].sort((a, b) => a.at - b.at)
@@ -304,9 +348,9 @@ export function createBell(
   }
 
   async function replanNow(by: 'page' | 'worker', now: Date): Promise<boolean> {
-    if ((await zvonok.status()) !== 'on') {
+    if ((await status()) !== 'on') {
       // Выключили без сети — сервер узнаёт сейчас; иначе запроса не будет.
-      await zvonok.sync()
+      await zvonok.sync().catch(() => undefined)
       return false
     }
     const [{ quiet }, alarms] = await Promise.all([readPrefs(), buildPlan(now)])
@@ -325,23 +369,23 @@ export function createBell(
 
   const channel = () => (typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(`${db.name}:changed`))
 
-  /** Только в работнике. Экран мог быть открыт — о пришедших записях ему говорится. */
+  /**
+   * Только в работнике. Экран мог быть открыт — о пришедших записях ему
+   * говорится сразу, у каждой: синхронизация бывает дольше, чем её ждёт показ,
+   * а не знающий о пришедшем экран правкой старой копии затёр бы новую.
+   */
   async function refresh(): Promise<void> {
     if (!setup.refresh) return
-    const stores = new Set<string>()
-    const off = db.onChange(({ store }) => stores.add(store))
-    try {
-      // Опоздавшее ляжет в базу само, просто не в этот показ.
-      await Promise.race([setup.refresh(), new Promise((done) => setTimeout(done, REFRESH_LIMIT))])
-    } catch {
-      // Нет сети — считаем по тому, что есть.
-    } finally {
-      off()
-    }
-    if (stores.size === 0) return
     const out = channel()
-    out?.postMessage([...stores])
-    out?.close()
+    const off = db.onChange(({ store }) => out?.postMessage([store]))
+    // Нет сети — считаем по тому, что есть.
+    const done = (async () => setup.refresh?.())().catch(() => undefined)
+    void done.then(() => {
+      off()
+      out?.close()
+    })
+    // Опоздавшее ляжет в базу само, просто не в этот показ.
+    await Promise.race([done, new Promise((resolve) => setTimeout(resolve, REFRESH_LIMIT))])
   }
 
   // ─── Пробуждение браузера ────────────────────────────────────────────────
@@ -352,7 +396,7 @@ export function createBell(
    * пропал, и напоминает прежний путь.
    */
   async function waits(now: Date): Promise<boolean> {
-    if ((await zvonok.status()) !== 'on') return false
+    if ((await status()) !== 'on') return false
     await refresh()
     const [{ quiet }, plan, rung, before] = await Promise.all([
       readPrefs(),
@@ -371,11 +415,11 @@ export function createBell(
    * уже названный регулярной темой (`said`), второй раз не звучит.
    */
   async function lateMoments(now: Date, said: readonly Topic[]): Promise<(MomentNotice & { tag: string })[]> {
-    if (!important || (await zvonok.status()) !== 'on') return []
+    if (!important || (await status()) !== 'on') return []
     const [{ alarms }, rung, { off }] = await Promise.all([readPlan(), readRung(), readPrefs()])
     const late = alarms.filter(
       ({ id, topic, at }) =>
-        at <= now.getTime() && at > now.getTime() - LIFE && !(id in rung) && id === momentId(topic, at) && !off.includes(topic),
+        at <= now.getTime() && at > now.getTime() - LIFE && !(id in rung) && parseId(id)?.moment === true && !off.includes(topic),
     )
     const told = new Set(said.flatMap(({ notice, sameAs }) => (notice && sameAs !== undefined ? [sameAs] : [])))
     const result: (MomentNotice & { tag: string })[] = []
@@ -392,13 +436,13 @@ export function createBell(
 
   /** За один пуш: свежее берётся раз, показанные темы отмечаются разом в конце. */
   let fresh: Promise<void> | null = null
-  let shownKeys: string[] = []
+  let said: { key: string; day: DateStr }[] = []
 
-  async function notice(topic: string): Promise<BellNotice | null> {
+  async function notice(topic: string, alarm: BellAlarm): Promise<BellNotice | null> {
     const now = new Date()
-    const day = toDateStr(now)
+    const today = toDateStr(now)
     if (topic === TEST_TOPIC) {
-      const reason = (await topics(day)).find((each) => each.notice)?.notice
+      const reason = (await topics(today)).find((each) => each.notice)?.notice
       return look(
         {
           title: 'Проверка: звонок дошёл',
@@ -415,25 +459,42 @@ export function createBell(
     if (off.includes(topic)) return null
     // Обычный пуш служба держит до четырёх часов — мог дойти уже ночью.
     const awake = !isQuiet(now.getHours(), quiet)
+    // Развод с соседями перенёс вечерний за тихие часы, служба держала до
+    // полуночи — звонок говорит о своём дне: сегодняшний впереди.
+    const own = parseId(alarm.id)
+    const day = own && !own.moment && own.day < today ? own.day : today
     const regular = (await rules.topics(day)).find(({ tag }) => tag === topic)
     if (!regular) {
       const found = await important?.notice(topic, now)
       return found ? look({ ...found, tag: topic }, awake) : null
     }
     if (!regular.notice) return null
-    // Браузер уже напомнил сегодня: то же уведомление на том же месте, без звука.
-    const again = (await settings.get<string>(regular.loudKey)) === day
-    shownKeys.push(regular.loudKey)
-    return look({ ...regular.notice, tag: regular.tag, target: regular.target }, awake && !again)
+    // Браузер уже напомнил: то же уведомление на том же месте, без звука.
+    const again = ((await settings.get<string>(regular.loudKey)) ?? '') >= day
+    // Тихое дня не закрывает — как и у пробуждения браузера.
+    said.push({ key: awake ? regular.loudKey : regular.quietKey, day })
+    const { title, body } = regular.notice
+    return look(
+      {
+        title,
+        body: day === today ? body : `Дошло позже, это за ${day.slice(8)}.${day.slice(5, 7)}. ${body}`.trim(),
+        tag: regular.tag,
+        target: regular.target,
+      },
+      awake && !again,
+    )
   }
 
   async function onRing({ at, alarms, shown }: BellRing): Promise<void> {
-    const keys = shownKeys
-    shownKeys = []
+    const marks = said
+    said = []
     fresh = null
     const now = new Date(at)
     if (alarms.length > 0 && alarms.every(({ topic }) => topic === TEST_TOPIC)) return
-    for (const key of keys) await settings.set(key, toDateStr(now))
+    // День — тот, о котором сказано; отметка нового дня назад не двигается.
+    for (const { key, day } of marks) {
+      if (((await settings.get<string>(key)) ?? '') < day) await settings.set(key, day)
+    }
     // Один пуш снимает на сервере всё наступившее (Р-09 «Звонка»).
     const due = (await readPlan()).alarms.filter((alarm) => alarm.at <= at + EARLY)
     await markRung([...alarms, ...due].map(({ id }) => id), at)
@@ -493,12 +554,12 @@ export function createBell(
   }
 
   async function disable(): Promise<void> {
-    if ((await zvonok.status()) === 'on') await zvonok.disable()
+    if ((await status()) === 'on') await zvonok.disable()
   }
 
   return {
     topicList: setup.topics,
-    status: () => zvonok.status(),
+    status,
     enable,
     disable,
     readPrefs,
@@ -514,13 +575,6 @@ export function createBell(
     lateMoments,
     ring: { notice, idle: look({ ...setup.idle, tag: 'bell-idle' }, false), onRing } satisfies BellRules,
   }
-}
-
-const momentId = (topic: string, at: number): string => `${topic}-${Math.floor(at / 60_000)}`
-
-/** Тема из id будильника важного момента: `momentId` наоборот. */
-function topicOf(id: string): string {
-  return id.slice(0, id.lastIndexOf('-'))
 }
 
 export type Bell = ReturnType<typeof createBell>
