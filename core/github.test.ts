@@ -390,4 +390,28 @@ describe('предел времени запроса', () => {
     expire()
     await expect(head).rejects.toThrow('GitHub не отвечает')
   })
+
+  it('большому файлу — больше времени: предел растёт с размером, что отправлять, что скачивать', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    const { api } = client({
+      '/git/trees/': { body: { tree: [{ path: 'a.json', sha: 'big', type: 'blob', size: 1_500_000 }, { path: 'b.json', sha: 'small', type: 'blob', size: 100 }] } },
+      '/git/trees': { body: { sha: 't' } },
+      '/git/commits': { body: { sha: 'c' } },
+      '/git/blobs/': { body: { content: toBase64('[]'), encoding: 'base64' } },
+    })
+    const last = () => timeout.mock.calls.at(-1)?.[0] ?? 0
+
+    await api.tree('c1')
+    expect(last()).toBe(REQUEST_LIMIT_MS)
+    await api.blob('small')
+    expect(last()).toBeLessThan(REQUEST_LIMIT_MS + 1000)
+    // Два мегабайта base64 — и при трёх килобайтах в секунду должны успеть.
+    await api.blob('big')
+    expect(last()).toBeGreaterThan((1_500_000 * 4) / 3 / 3)
+
+    // Кириллица: семьсот тысяч букв — вдвое больше байт. Коммит — уже мелочь.
+    await api.commit({ parent: 'c1', files: [{ path: 'a.json', content: 'ы'.repeat(700_000) }], message: 'x' })
+    expect(timeout.mock.calls.at(-2)?.[0]).toBeGreaterThan(1_400_000 / 3)
+    expect(last()).toBeLessThan(REQUEST_LIMIT_MS + 1000)
+  })
 })

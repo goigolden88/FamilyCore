@@ -198,6 +198,9 @@ export type SyncStatus = {
 /** Через сколько повторить проход, проигравший гонку до конца (Р-62 «Дневников»). Есть в справке. */
 export const RETRY_MS = 60_000
 
+/** Реже повторять не вышедший вовремя проход незачем: пауза растёт до этого (Я-56). */
+const SLOW_RETRY_MS = 30 * 60_000
+
 // ─── Когда запускать ───────────────────────────────────────────────────────
 
 /** Сколько ждать тишины после последней правки, прежде чем отправлять. Есть в справке. */
@@ -641,6 +644,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       const expiry = api.tokenExpiry()
       if (expiry && expiry !== current.tokenExpires) await saveConfig({ tokenExpires: expiry })
 
+      slowRuns = 0
       publish({ state: 'idle', error: '', badToken: false, deferred: false })
       await refreshStatus()
       return result
@@ -664,7 +668,13 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         badToken: error instanceof GitHubError && error.badToken,
         deferred: false,
       })
-      if (error instanceof GitHubError && error.slow) later(RETRY_MS)
+      // Повтор начинает с нуля и тратит трафик — каждый следующий вдвое позже.
+      // Правка, сделанная за время прохода, своего запуска уже ждёт — его не отодвигаем.
+      if (error instanceof GitHubError && error.slow) {
+        const pause = Math.min(RETRY_MS * 2 ** slowRuns, SLOW_RETRY_MS)
+        if (!timer || due > Date.now() + pause) later(pause)
+        slowRuns += 1
+      }
       await refreshStatus()
       return null
     }
@@ -673,10 +683,15 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   // ─── Когда запускать ─────────────────────────────────────────────────────
 
   let timer: ReturnType<typeof setTimeout> | null = null
+  /** Когда сработает `timer`. */
+  let due = 0
   let lastAuto = 0
+  /** Сколько проходов подряд не уложились в предел запроса. */
+  let slowRuns = 0
 
   function later(delay: number): void {
     if (timer) clearTimeout(timer)
+    due = Date.now() + delay
     timer = setTimeout(() => {
       timer = null
       lastAuto = Date.now()

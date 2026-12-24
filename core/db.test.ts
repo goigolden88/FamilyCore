@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
 import { forceCloseDatabase, IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { steps } from '../testing/github.ts'
 import { shelf, shelfConfig, type Session, type Shelf } from '../testing/shelf.ts'
 import { createDb } from './db.ts'
 import { checkConfig, LOCAL_STORES } from './model.ts'
@@ -990,6 +991,24 @@ describe('страница прежней версии при базе ново�
       expect((await next.get('shelves', 'i1'))?.name).toBe('Чтение')
     } finally {
       await next.close()
+    }
+  })
+
+  it('стартуют разом: новая уводит соединение на любом шаге открытия — прежняя открывает заново', async () => {
+    await db.put('shelves', item('i1'))
+    for (let delay = 0; delay < 25; delay += 1) {
+      const page = createDb(shelf)
+      const next = createDb(shelfConfig({ schemaVersion: delay + 2, migrations: [step({ to: delay + 2 })] }))
+      try {
+        const reading = page.getAll('shelves').then((rows) => rows.length, (error: unknown) => String(error))
+        await steps(delay)
+        const [read] = await Promise.all([reading, next.ready()])
+        expect(read, `шаг ${delay}`).toBe(1)
+        expect((await page.getAll('shelves')).length).toBe(1)
+      } finally {
+        await page.close()
+        await next.close()
+      }
     }
   })
 
