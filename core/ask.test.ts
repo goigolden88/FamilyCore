@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   ASK_SPANS,
   OWN_QUESTION,
+  askChoice,
   askFileName,
   askPeriod,
+  askSpans,
   askText,
+  isAllTime,
   questionText,
   sizeText,
   type AskQuestion,
@@ -48,6 +51,68 @@ describe('questionText', () => {
 
   it('незнакомый выбор — null', () => {
     expect(questionText(QUESTIONS, 'gone', '')).toBeNull()
+  })
+})
+
+describe('свой период и разделы у вопроса — Я-60', () => {
+  const sections = [
+    { id: 'books', label: 'Книги' },
+    { id: 'shelves', label: 'Полки' },
+  ]
+  const questions: readonly AskQuestion[] = [
+    { id: 'plain', label: 'Обычный', text: 'x' },
+    { id: 'next', label: 'Что дальше', text: 'x', span: 'all', sections: ['books'] },
+    { id: 'gone', label: 'Старый раздел', text: 'x', span: 'month', sections: ['убран'] },
+  ]
+  const untouched = { span: null, sections: null }
+
+  it('вопрос без полей — как раньше: неделя, все разделы, три периода', () => {
+    expect(askChoice(QUESTIONS, 'shelf', sections, untouched)).toEqual({ span: 'week', sections: ['books', 'shelves'], fits: null })
+    expect(askChoice(QUESTIONS, 'shelf', [], untouched)).toEqual({ span: 'week', sections: [], fits: null })
+    expect(askSpans(QUESTIONS)).toEqual(ASK_SPANS)
+  })
+
+  it('не трогал — период и разделы ставит вопрос, и свой вопрос их не наследует', () => {
+    expect(askChoice(questions, 'next', sections, untouched)).toEqual({ span: 'all', sections: ['books'], fits: null })
+    expect(askChoice(questions, OWN_QUESTION, sections, untouched)).toEqual({ span: 'week', sections: ['books', 'shelves'], fits: null })
+  })
+
+  it('выбранное руками при смене вопроса остаётся, а нужное вопросу — названо', () => {
+    const manual = { span: 'quarter' as const, sections: ['shelves'] }
+    expect(askChoice(questions, 'plain', sections, manual)).toEqual({ span: 'quarter', sections: ['shelves'], fits: null })
+    expect(askChoice(questions, 'next', sections, manual)).toEqual({ span: 'quarter', sections: ['shelves'], fits: { text: 'Всё время, Книги', manual: untouched } })
+  })
+
+  it('тронул одно — другое по-прежнему от вопроса', () => {
+    expect(askChoice(questions, 'next', sections, { span: 'week', sections: null })).toEqual({
+      span: 'week',
+      sections: ['books'],
+      fits: { text: 'Всё время', manual: untouched },
+    })
+  })
+
+  it('«Выбрать подходящее» возвращает только нужное вопросу', () => {
+    const month: readonly AskQuestion[] = [{ id: 'm', label: 'Месяц', text: 'x', span: 'month' }]
+    const choice = askChoice(month, 'm', sections, { span: 'week', sections: ['shelves'] })
+    expect(choice.fits).toEqual({ text: 'Месяц', manual: { span: null, sections: ['shelves'] } })
+  })
+
+  it('сняты все разделы — это выбор человека, а не «все»', () => {
+    expect(askChoice(questions, 'plain', sections, { span: null, sections: [] }).sections).toEqual([])
+  })
+
+  it('раздела у приложения больше нет — все разделы', () => {
+    expect(askChoice(questions, 'gone', sections, untouched)).toEqual({ span: 'month', sections: ['books', 'shelves'], fits: null })
+  })
+
+  it('«всё время» — раньше любой записи, до сегодня; на выбор — только если вопрос просит', () => {
+    const period = askPeriod('all', '2026-12-24')
+    expect(period.to).toBe('2026-12-24')
+    expect([isAllTime(period), isAllTime(askPeriod('quarter', '2026-12-24'))]).toEqual([true, false])
+    expect(askSpans(questions).map((each) => each.label)).toEqual(['7 дней', 'Месяц', 'Квартал', 'Всё время'])
+    const text = askText({ app: 'Полка', question: 'x', span: 'all', period, day: '2026-12-24', data: 'x' })
+    expect(text).toContain('Период: всё время, по 24 декабря 2026.')
+    expect(text).not.toContain('1900')
   })
 })
 
