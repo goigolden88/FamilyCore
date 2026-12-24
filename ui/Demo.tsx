@@ -104,7 +104,7 @@ export function DemoOffer({ own }: { own: readonly string[] }) {
         трогает: демо живёт отдельно, без синхронизации. Выйти можно в любой момент — демо сотрётся.
       </p>
       <div className="row row--wrap">
-        <button type="button" className="btn btn--primary" onClick={() => void answer(true)}>
+        <button type="button" className="btn btn--primary" onClick={() => askToLeave(() => void answer(true))}>
           Открыть демо
         </button>
         <button type="button" className="btn" onClick={() => void answer(false)}>
