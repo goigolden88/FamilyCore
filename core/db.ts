@@ -29,6 +29,7 @@
 
 import { nowIso, stampAfter, today } from './dates.ts'
 import { demoDbName, isDemo } from './demo.ts'
+import { ulid } from './id.ts'
 import { sortKeys } from './layout.ts'
 import { checkConfig } from './model.ts'
 import type { AppConfig, Base, Migration, StoreMap, StoreOf } from './model.ts'
@@ -155,6 +156,20 @@ export function checkSnapshotVersion(
  * от базы (Я-55).
  */
 const WORKS_FROM = 'worksFrom'
+
+/**
+ * Ключ в `meta`: метка базы, своя у каждой заведённой. По ней страница узнаёт,
+ * что открыла заново ту же базу, а не пустую на месте стёртой (Я-56).
+ */
+const BASE_ID = 'baseId'
+
+/** Базу стёрли, пока страница открыта (Я-56). */
+function wiped(): Error {
+  return new Error(
+    'Данные приложения на этом устройстве стёрты. Скопируйте набранное и перезагрузите страницу: ' +
+      'с синхронизацией записи вернутся с сервера.',
+  )
+}
 
 // ─── Чья версия победит ────────────────────────────────────────────────────
 
@@ -472,6 +487,9 @@ export function createDb<R extends StoreMap>(
 
   let connection: Promise<IDBDatabase> | null = null
 
+  /** Метка базы, которую эта страница уже открывала; null — ещё не открывала. */
+  let known: string | null = null
+
   function open(): Promise<IDBDatabase> {
     if (connection) return connection
 
@@ -504,7 +522,7 @@ export function createDb<R extends StoreMap>(
       }
       request.onblocked = () =>
         reject(new Error('База занята другой вкладкой приложения. Закройте её и обновите страницу.'))
-    })
+    }).then(sameBase)
 
     // Провал не кешируем: следующий вызов должен попробовать заново.
     connection.catch(() => {
@@ -515,12 +533,32 @@ export function createDb<R extends StoreMap>(
   }
 
   /**
+   * Та ли это база, что была. Стёртую открытие заводит заново пустой — здесь
+   * или в другой вкладке, — и проход отправил бы пустоту на сервер поверх
+   * настоящих файлов. Метку ставит первый, кто открыл базу без неё.
+   */
+  async function sameBase(database: IDBDatabase): Promise<IDBDatabase> {
+    const tx = database.transaction('meta', 'readwrite')
+    const store = tx.objectStore('meta')
+    const row = await req<{ value: string } | undefined>(store.get(BASE_ID))
+    const id = row?.value ?? ulid()
+    if (!row) store.put({ key: BASE_ID, value: id })
+    await finished(tx)
+
+    if (known !== null && known !== id) {
+      database.close()
+      throw wiped()
+    }
+    known = id
+    return database
+  }
+
+  /**
    * Другая вкладка запросила версию выше. Не отпустим соединение —
    * её обновление зависнет молча, и она останется на старой схеме.
    *
-   * Закрыл сам браузер — сбой хранилища, стёртые данные сайта, — следующее
-   * обращение откроет базу заново. Иначе каждая запись отказывала бы до
-   * перезапуска приложения.
+   * Закрыл сам браузер — следующее обращение откроет базу заново, иначе каждая
+   * запись отказывала бы до перезапуска. Стёртую не примет: `sameBase`.
    */
   function yielding(database: IDBDatabase): IDBDatabase {
     database.onversionchange = () => {
@@ -606,6 +644,7 @@ export function createDb<R extends StoreMap>(
       ;(await connection).close()
       connection = null
     }
+    known = null
 
     return new Promise((resolve, reject) => {
       const skipped: string[] = []
@@ -1149,10 +1188,12 @@ export function createDb<R extends StoreMap>(
 
     /** Закрывает соединение. Нужно тестам и переключению вкладок. */
     async close(): Promise<void> {
-      if (!connection) return
-      const database = await connection
-      database.close()
-      connection = null
+      try {
+        if (connection) (await connection).close()
+      } finally {
+        connection = null
+        known = null
+      }
     },
   }
 }

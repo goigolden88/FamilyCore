@@ -1,10 +1,10 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { github, random, steps } from '../testing/github.ts'
 import { shelf, type Shelf } from '../testing/shelf.ts'
 import { createDb } from './db.ts'
-import { blobSha } from './github.ts'
-import { createSync } from './sync.ts'
+import { createSync, RETRY_MS } from './sync.ts'
 
 /**
  * Обмен в фоне (Я-56): работник и открытая страница — две копии одного кода
@@ -12,87 +12,10 @@ import { createSync } from './sync.ts'
  * разом, ничего не теряется: ни записанное человеком посреди обмена, ни
  * пришедшее с другого устройства.
  *
- * GitHub — подставной, с настоящими правилами: коммит на старом родителе
- * не сдвигает ветку. Второе устройство отправляет своё тогда же. Каждый ответ приходит через случайное число шагов, так
- * что два прохода всякий раз переплетаются по-своему; зерно — номер прогона.
+ * GitHub — подставной (`testing/github.ts`); второе устройство отправляет своё
+ * тогда же. Каждый ответ приходит через случайное число шагов, так что два
+ * прохода всякий раз переплетаются по-своему; зерно — номер прогона.
  */
-
-/** Типов node в проекте нет. */
-declare const setImmediate: (run: () => void) => void
-
-function random(seed: number): () => number {
-  let state = seed
-  return () => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
-    return state / 2_147_483_648
-  }
-}
-
-const steps = async (count: number) => {
-  for (let i = 0; i < count; i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
-}
-
-function github(next: () => number) {
-  const blobs = new Map<string, string>()
-  const trees = new Map<string, Record<string, string>>([['t0', {}]])
-  const commits = new Map<string, { tree: string; parent: string | null }>([['c0', { tree: 't0', parent: null }]])
-  let head = 'c0'
-  let refused = 0
-
-  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
-
-  async function answer(path: string, method: string, body: Record<string, unknown>): Promise<Response> {
-    const last = path.split('/').at(-1)?.split('?')[0] ?? ''
-    if (path.includes('/git/ref/')) return json({ object: { sha: head } })
-    if (path.includes('/git/blobs/')) {
-      const bytes = new TextEncoder().encode(blobs.get(last) ?? '')
-      return json({ encoding: 'base64', content: btoa(String.fromCharCode(...bytes)) })
-    }
-    if (path.includes('/git/trees') && method === 'GET') {
-      const files = trees.get(commits.get(last)?.tree ?? '') ?? {}
-      return json({ tree: Object.entries(files).map(([name, sha]) => ({ path: name, sha, type: 'blob' })) })
-    }
-    if (path.includes('/git/trees')) {
-      const files = { ...trees.get(commits.get(body.base_tree as string)?.tree ?? '') }
-      for (const file of body.tree as { path: string; content: string }[]) {
-        const sha = await blobSha(file.content)
-        blobs.set(sha, file.content)
-        files[file.path] = sha
-      }
-      trees.set(`t${trees.size}`, files)
-      return json({ sha: `t${trees.size - 1}` })
-    }
-    if (path.includes('/git/commits')) {
-      commits.set(`c${commits.size}`, { tree: body.tree as string, parent: (body.parents as string[])[0] ?? null })
-      return json({ sha: `c${commits.size - 1}` })
-    }
-    // Сдвиг ветки: только вперёд от нынешней головы.
-    if (commits.get(body.sha as string)?.parent !== head) {
-      refused += 1
-      return json({ message: 'Update is not a fast forward' }, 422)
-    }
-    head = body.sha as string
-    return json({})
-  }
-
-  const fetch = (async (url: string, init: RequestInit = {}) => {
-    await steps(Math.floor(next() * 6))
-    const reply = await answer(url, init.method ?? 'GET', init.body ? JSON.parse(init.body as string) : {})
-    await steps(Math.floor(next() * 6))
-    return reply
-  }) as unknown as typeof globalThis.fetch
-
-  return {
-    fetch,
-    refused: () => refused,
-    text: () => {
-      const files = trees.get(commits.get(head)?.tree ?? '') ?? {}
-      return Object.values(files)
-        .map((sha) => blobs.get(sha))
-        .join('\n')
-    },
-  }
-}
 
 /** Страница или работник: своё соединение и своё состояние прохода, база — общая. */
 async function context(base: IDBFactory) {
@@ -123,6 +46,7 @@ async function settled(work: Promise<unknown>): Promise<void> {
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -185,5 +109,29 @@ describe('работник и открытая страница обменива
     await page.sync.syncNow()
     expect(server.text()).toContain('Записал и закрыл')
     expect(await page.db.listDirty()).toEqual([])
+  })
+})
+
+describe('GitHub не ответил за отведённое время', () => {
+  it('проход повторяется сам: сеть есть, и её возвращения не дождаться', async () => {
+    const server = github(() => 0)
+    const { page } = await device()
+    await page.db.put('shelves', shelfOf('k', 'По плохой связи'))
+
+    const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort())
+    vi.stubGlobal('fetch', () => Promise.reject(new DOMException('вышел', 'TimeoutError')))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await page.sync.syncNow()
+    expect(page.sync.getStatus()).toMatchObject({ state: 'error', error: expect.stringContaining('слишком медленная') })
+
+    limit.mockRestore()
+    vi.stubGlobal('fetch', server.fetch)
+    await vi.advanceTimersByTimeAsync(RETRY_MS - 1)
+    await steps(200)
+    expect(server.text()).not.toContain('По плохой связи')
+    await vi.advanceTimersByTimeAsync(1)
+    vi.useRealTimers()
+    await vi.waitFor(() => expect(page.sync.getStatus().state).toBe('idle'))
+    expect(server.text()).toContain('По плохой связи')
   })
 })
