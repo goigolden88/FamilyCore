@@ -37,7 +37,7 @@ export function useWhatsNew(
     }
   }, [db])
 
-  const plan = seen === undefined || !base.counted ? null : unseenChanges(changes, seen, base.empty)
+  const plan = seen === undefined || !base.counted ? null : unseenChanges(changes, seen, base.empty, db.demo)
   const mark = plan?.markSeen ?? null
 
   // Свежая установка: всё прочитано сразу, без показа.
