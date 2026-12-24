@@ -12,7 +12,8 @@
  *   3. Вливаем их в базу по правилу Р-07 «Дневников»: по `id` побеждает поздний `updatedAt`
  *   4. Пересобираем дерево из базы целиком (Р-33 «Дневников»)
  *   5. Отправляем одним коммитом только разошедшиеся файлы (Р-32 «Дневников»);
- *      срез итогов `summary.json` едет тем же коммитом, если разошёлся (Я-16)
+ *      срез итогов `summary.json` едет тем же коммитом, если разошёлся (Я-16),
+ *      журнал ошибок устройства — своим файлом `.errors/<метка>.json` (Я-65)
  *   6. Ветка ушла вперёд — перечитываем и сливаемся заново: три попытки
  *      с паузой, потом повтор через минуту (Р-62 «Дневников»)
  *
@@ -28,8 +29,10 @@
 
 import { nowIso, today } from './dates.ts'
 import type { DateStr } from './dates.ts'
-import { family, nearby } from './db.ts'
+import { BASE_ID, family, nearby } from './db.ts'
 import type { Db, DirtyRef, StoreData, Ties } from './db.ts'
+import { ERROR_KEYS, deviceWord, errorsFile, sendable, sentNow, worthCommit } from './errors.ts'
+import type { Sent } from './errors.ts'
 import { GitHubError, blobSha, createClient, parseRepo } from './github.ts'
 import type { Client, RepoInfo } from './github.ts'
 import { META_PATH, README_PATH, createLayout, parseFile } from './layout.ts'
@@ -167,6 +170,19 @@ export type Ports<R extends StoreMap = StoreMap> = {
   remember: (shas: ShaByPath, commit: string | null) => Promise<void>
   /** Показать срез соседям по устройству (Я-58). Обмен этого не ждёт и об отказе не узнаёт. */
   share?: (summary: Summary) => void
+  /** Журнал ошибок этого устройства для репозитория (Я-65); null — отправлять нечего. */
+  errors?: () => Promise<ErrorsPart | null>
+}
+
+/** Файл ошибок устройства и всё, что проходу нужно, чтобы решить, везти ли его. */
+export type ErrorsPart = {
+  file: RepoFile
+  /** Ошибок нет: файл нужен, только чтобы опустошить лежащий. */
+  empty: boolean
+  /** Стоит ли своего коммита, когда отправлять больше нечего. */
+  worth: boolean
+  /** Отправлено. */
+  sent: () => Promise<void>
 }
 
 /** Сколько раз перечитываем и сливаемся заново, проиграв гонку (Р-62 «Дневников»). */
@@ -411,26 +427,58 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       ports.share?.(summary)
     }
     const upload = await planUpload(files, tree)
+    const own = upload.files.length
+    const errors = await errorsOf(ports, tree, own > 0)
 
-    if (upload.files.length === 0) {
-      // Отправлять нечего: на сервере уже лежит ровно то же самое. Пометки
-      // снимаются — их содержимое доехало, пусть и не этим проходом.
+    /** Отправлять нечего: на сервере уже лежит ровно то же самое. */
+    async function settled(): Promise<SyncResult> {
+      // Пометки снимаются — их содержимое доехало, пусть и не этим проходом.
       await ports.remember({ ...tree, ...upload.shas }, head)
       await ports.clearDirty(dirtyAtStart)
       return { pulled, pushed: 0, commit: head, summaryError }
     }
 
-    const commit = await api.commit({
-      parent: head,
-      files: upload.files,
-      message: message(upload.files),
-    })
-    await api.moveBranch(commit, { create: false })
+    if (own === 0 && !errors) return settled()
 
-    await ports.remember({ ...tree, ...upload.shas }, commit)
+    const toSend = errors ? [...upload.files, errors.part.file] : upload.files
+    let commit: string
+    try {
+      commit = await api.commit({ parent: head, files: toSend, message: message(toSend) })
+      await api.moveBranch(commit, { create: false })
+    } catch (error) {
+      // Не уехали одни ошибки — записи все на месте, красной точки это не стоит (Я-65).
+      if (own === 0) return settled()
+      throw error
+    }
+
+    await ports.remember({ ...tree, ...upload.shas, ...(errors ? { [errors.part.file.path]: errors.sha } : {}) }, commit)
     await ports.clearDirty(dirtyAtStart)
+    // Не записалось — ошибки уедут ещё раз; данные важнее.
+    await errors?.part.sent().catch(() => undefined)
 
-    return { pulled, pushed: upload.files.length, commit, summaryError }
+    return { pulled, pushed: toSend.length, commit, summaryError }
+  }
+
+  /**
+   * Файл ошибок этого устройства, если его пора везти (Я-65). С коммитом
+   * человека он едет попутно; своего стоит не всегда (`worthCommit`) — или когда
+   * на сервере его нет вовсе. Сбой здесь — не сбой обмена.
+   */
+  async function errorsOf(
+    ports: Ports<R>,
+    tree: ShaByPath,
+    riding: boolean,
+  ): Promise<{ part: ErrorsPart; sha: string } | null> {
+    try {
+      const part = (await ports.errors?.()) ?? null
+      if (!part) return null
+      const lying = tree[part.file.path]
+      if (lying === undefined ? part.empty : !riding && !part.worth) return null
+      const sha = await blobSha(part.file.content)
+      return sha === lying ? null : { part, sha }
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -536,6 +584,25 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
 
       share: (summary) => {
         nearby.put(config.dbName, nearbyOf(config.name, import.meta.env.BASE_URL, summary)).catch(() => undefined)
+      },
+
+      async errors() {
+        const [log, built, sent, id] = await Promise.all([
+          db.settings.get<unknown>(ERROR_KEYS.log),
+          db.settings.get<string>(ERROR_KEYS.built),
+          db.settings.get<Sent>(ERROR_KEYS.sent),
+          db.meta.get<string>(BASE_ID),
+        ])
+        const now = Date.now()
+        const errors = sendable(log, now)
+        // Без метки базы файл не подписать.
+        if (id === undefined) return null
+        return {
+          file: errorsFile(id, { device: deviceWord(navigator.userAgent), built: built ?? '', errors }),
+          empty: errors.length === 0,
+          worth: worthCommit(sent, errors, now),
+          sent: () => db.settings.set(ERROR_KEYS.sent, sentNow(errors, now)),
+        }
       },
     }
   }
