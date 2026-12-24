@@ -165,8 +165,8 @@ export type Ports<R extends StoreMap = StoreMap> = {
   clearDirty: (refs: readonly DirtyRef<R>[]) => Promise<void>
   remembered: () => Promise<ShaByPath>
   remember: (shas: ShaByPath, commit: string | null) => Promise<void>
-  /** Показать срез соседям по устройству (Я-58). Не кидает. */
-  share?: (summary: Summary) => Promise<void>
+  /** Показать срез соседям по устройству (Я-58). Обмен этого не ждёт и об отказе не узнаёт. */
+  share?: (summary: Summary) => void
 }
 
 /** Сколько раз перечитываем и сливаемся заново, проиграв гонку (Р-62 «Дневников»). */
@@ -405,7 +405,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     const { summary, error: summaryError } = summaryOf(data, day)
     if (summary) {
       files.push(summaryFile(summary))
-      await ports.share?.(summary)
+      ports.share?.(summary)
     }
     const upload = await planUpload(files, tree)
 
@@ -531,8 +531,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         if (commit) await db.settings.set(KEYS.lastCommit, commit)
       },
 
-      share: (summary) =>
-        nearby.put(config.dbName, nearbyOf(config.name, import.meta.env.BASE_URL, summary)).catch(() => undefined),
+      share: (summary) => {
+        nearby.put(config.dbName, nearbyOf(config.name, import.meta.env.BASE_URL, summary)).catch(() => undefined)
+      },
     }
   }
 
@@ -542,7 +543,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     try {
       const ports = realPorts()
       const { summary } = summaryOf(await ports.readAll(), today())
-      if (summary) await ports.share?.(summary)
+      if (summary) ports.share?.(summary)
     } catch {
       // Обмену это не ошибка: соседи покажут прежнее.
     }

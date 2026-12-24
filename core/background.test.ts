@@ -120,6 +120,7 @@ describe('работник и открытая страница обменива
 
     const { worker } = await device(config)
     await worker.sync.syncNow()
+    await steps(50)
     expect((await nearby.read()).polka).toMatchObject({ attention: [{ label: 'Книги без даты', count: 1 }] })
   })
 })
