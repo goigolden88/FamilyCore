@@ -227,6 +227,14 @@ export function formatDateLong(d: DateStr): string {
   return `${date.getDate()} ${MONTHS_GENITIVE[date.getMonth()]} ${date.getFullYear()}`
 }
 
+const WEEKDAYS = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота']
+
+/** `2026-12-22` → `вторник, 22 декабря`: день на главном экране, где год и так ясен. */
+export function formatWeekday(d: DateStr): string {
+  const date = toDate(d)
+  return `${WEEKDAYS[date.getDay()]}, ${date.getDate()} ${MONTHS_GENITIVE[date.getMonth()]}`
+}
+
 /**
  * Сколько дней от `from` до `to`. Отрицательное — `to` раньше.
  *

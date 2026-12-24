@@ -507,6 +507,223 @@ a.chart__col:focus-visible .chart__label {
   font-size: 14px;
 }
 
+/* ─── «Заголовок» и узкая шапка (Я-61) ────────────────────────────────────── */
+
+/* Название и день — мелко: крупное на экране одно, фраза под шапкой. */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  margin-bottom: 20px;
+  border-bottom: 2px solid var(--text);
+}
+
+.topbar__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  min-width: 0;
+  padding: 6px 0;
+}
+
+.topbar__title h1 {
+  font-size: 17px;
+  letter-spacing: 0;
+}
+
+.topbar__title .muted {
+  font-size: 14px;
+}
+
+.topbar__tools {
+  display: flex;
+  flex: none;
+}
+
+.topbar__tools .gear {
+  margin-right: 0;
+}
+
+.topbar__more {
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.topbar__menu {
+  position: relative;
+}
+
+.topbar__list {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 4;
+  width: max-content;
+  max-width: min(18rem, 80vw);
+  padding: 4px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.18);
+}
+
+.topbar__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 48px;
+  padding: 6px 16px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.topbar__item:hover,
+.topbar__item:focus-visible {
+  background: var(--surface);
+}
+
+.topbar__item .dot {
+  align-self: center;
+  margin: 0;
+}
+
+/* Одна фраза на весь экран: размер — от ширины, переносится по словам.
+   Рвётся только слово, которое не встало бы и одно на строке. */
+.headline__lead {
+  margin: 0 0 10px;
+  font-size: clamp(28px, 8.6vw, 44px);
+  font-weight: 750;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  text-transform: none;
+  text-wrap: balance;
+  color: var(--text);
+}
+
+.headline__lead a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.headline__detail {
+  margin: 0;
+}
+
+.headline__acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.headline__ask {
+  flex-basis: 100%;
+  margin: 0;
+  font-weight: 600;
+}
+
+.headline__later {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* Колонка чисел — по самому широкому из них: строки берут её у списка. */
+.headline__rows {
+  display: grid;
+  grid-template-columns: fit-content(38%) minmax(0, 1fr);
+  column-gap: 16px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.headline__row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.headline__num {
+  padding: 8px 0;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  color: var(--accent);
+}
+
+.headline__num small {
+  font-size: 15px;
+  letter-spacing: 0;
+}
+
+/* Без нуля длинное слово распёрло бы колонку, а с ней и экран. */
+.headline__num,
+.headline__cell {
+  min-width: 0;
+}
+
+/* Слово шире места — чужое название или крупный шрифт — переносится в любом
+   месте блока. `anywhere`, а не `break-word`: только он ужимает и кнопку. */
+.headline {
+  overflow-wrap: anywhere;
+}
+
+.headline .btn {
+  max-width: 100%;
+}
+
+.headline__cell--wide {
+  grid-column: 1 / -1;
+}
+
+/* Одна строка с полями — ровно 44 пикселя касания: строка — ссылка на запись. */
+.headline__text {
+  display: block;
+  padding: 10px 0;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.headline__cell .headline__acts {
+  margin: 2px 0 8px;
+}
+
+.headline__lead--done,
+.headline__row--done .headline__num,
+.headline__row--done .headline__text {
+  color: var(--muted);
+}
+
+.headline__rest {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
 /* ─── «В этот день» (Я-57) ────────────────────────────────────────────────── */
 
 .then {

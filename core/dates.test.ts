@@ -18,6 +18,7 @@ import {
   formatDateOrMonth,
   formatMonth,
   formatPeriod,
+  formatWeekday,
   inPeriod,
   isDateStr,
   parseDate,
@@ -144,6 +145,13 @@ describe('формат', () => {
     expect(isDateStr('2026-09-07')).toBe(true)
     expect(isDateStr('2026-02-31')).toBe(false)
     expect(isDateStr('07.09.2026')).toBe(false)
+  })
+})
+
+describe('formatWeekday', () => {
+  it('день недели словом, без года', () => {
+    expect(formatWeekday('2026-12-22')).toBe('вторник, 22 декабря')
+    expect(formatWeekday('2027-01-03')).toBe('воскресенье, 3 января')
   })
 })
 
