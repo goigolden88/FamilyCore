@@ -16,6 +16,10 @@ describe('что показать после обновления', () => {
     expect(unseenChanges(list, null, true)).toEqual({ show: [], markSeen: 3 })
   })
 
+  it('демо — свежая и с записями: прежней версии человек не видел', () => {
+    expect(unseenChanges(list, null, false, true)).toEqual({ show: [], markSeen: 3 })
+  })
+
   it('обновилась копия без ключа, данные есть: только последняя запись', () => {
     expect(unseenChanges(list, null, false)).toEqual({ show: [list[2]], markSeen: null })
   })

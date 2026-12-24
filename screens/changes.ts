@@ -28,15 +28,18 @@ export type Change = {
  *   не говорит. Показываем ничего, отмечаем прочитанным всё
  * - с записями — копия, обновившаяся с версии, где этого окна не было:
  *   показываем последнюю запись, ради неё окно и появилось
+ *
+ * Демо — всегда свежая: записи в нём есть, а прежней версии человек не видел.
  */
 export function unseenChanges(
   changes: readonly Change[],
   seen: number | null,
   empty: boolean,
+  demo = false,
 ): { show: Change[]; markSeen: number | null } {
   const latest = changes.at(-1)?.id ?? null
   if (seen === null) {
-    if (empty) return { show: [], markSeen: latest }
+    if (empty || demo) return { show: [], markSeen: latest }
     const last = changes.at(-1)
     return { show: last ? [last] : [], markSeen: null }
   }
