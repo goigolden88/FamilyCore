@@ -664,6 +664,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         badToken: error instanceof GitHubError && error.badToken,
         deferred: false,
       })
+      if (error instanceof GitHubError && error.slow) later(RETRY_MS)
       await refreshStatus()
       return null
     }

@@ -105,16 +105,19 @@ export class GitHubError extends Error {
   readonly conflict: boolean
   /** Токен не принят. Самая вероятная причина — вышел срок, выбранный при выпуске. */
   readonly badToken: boolean
+  /** Вышел предел запроса. Сеть при этом есть, и её возвращения ждать нечего — повторить самим. */
+  readonly slow: boolean
 
   constructor(
     message: string,
-    options: { status?: number; conflict?: boolean; badToken?: boolean } = {},
+    options: { status?: number; conflict?: boolean; badToken?: boolean; slow?: boolean } = {},
   ) {
     super(message)
     this.name = 'GitHubError'
     this.status = options.status ?? 0
     this.conflict = options.conflict ?? false
     this.badToken = options.badToken ?? false
+    this.slow = options.slow ?? false
   }
 }
 
@@ -215,10 +218,12 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
 
   /** Ответа нет вовсе — обрыв связи или вышел предел: HTTP-ошибка приходит обычным ответом. */
   function lost(signal: AbortSignal | null): GitHubError {
+    const slow = signal?.aborted ?? false
     return new GitHubError(
-      signal?.aborted
+      slow
         ? 'GitHub не отвечает: связь слишком медленная. Отправка отложена'
         : 'Нет связи с GitHub. Отправка отложена до сети',
+      { slow },
     )
   }
 
