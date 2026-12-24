@@ -507,6 +507,66 @@ a.chart__col:focus-visible .chart__label {
   font-size: 14px;
 }
 
+/* ─── «В этот день» (Я-57) ────────────────────────────────────────────────── */
+
+.then {
+  margin-bottom: 12px;
+}
+
+.then__when {
+  margin: 0;
+  font-size: 14px;
+}
+
+.then__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.then__row {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: break-word;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.then__detail {
+  font-size: 14px;
+}
+
+/* ─── «Рядом» (Я-58) ──────────────────────────────────────────────────────── */
+
+.nearby {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nearby__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: break-word;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.nearby__row > :first-child {
+  min-width: 0;
+}
+
 /* ─── Сворачивание ───────────────────────────────────────────────────────── */
 
 /* Заголовок блока — кнопка. Выглядит как прежний заголовок, а палец

@@ -29,6 +29,7 @@
 
 import { nowIso, stampAfter, today } from './dates.ts'
 import { demoDbName, isDemo } from './demo.ts'
+import { ulid } from './id.ts'
 import { sortKeys } from './layout.ts'
 import { checkConfig } from './model.ts'
 import type { AppConfig, Base, Migration, StoreMap, StoreOf } from './model.ts'
@@ -156,6 +157,20 @@ export function checkSnapshotVersion(
  */
 const WORKS_FROM = 'worksFrom'
 
+/**
+ * Ключ в `meta`: метка базы, своя у каждой заведённой. По ней страница узнаёт,
+ * что открыла заново ту же базу, а не пустую на месте стёртой (Я-56).
+ */
+const BASE_ID = 'baseId'
+
+/** Базу стёрли, пока страница открыта (Я-56). */
+function wiped(): Error {
+  return new Error(
+    'Данные приложения на этом устройстве стёрты. Скопируйте набранное и перезагрузите страницу: ' +
+      'с синхронизацией записи вернутся с сервера.',
+  )
+}
+
 // ─── Чья версия победит ────────────────────────────────────────────────────
 
 /** Чья версия остаётся при равном `updatedAt`: здешняя или с сервера (Я-53). */
@@ -227,7 +242,16 @@ export type Family = {
   repos: Record<string, string>
 }
 
-type FamilyStores = { token: IDBObjectStore; repos: IDBObjectStore }
+/**
+ * Вторая общая база (Я-58): что сейчас просит внимания в каждом приложении
+ * устройства. Отдельная, потому что в `family` хранилища не добавить: она
+ * открывается без номера версии (Я-40).
+ */
+export const NEARBY_DB = 'nearby'
+
+/** Хранилища общих баз. */
+const SHARED = { [FAMILY_DB]: ['token', 'repos'], [NEARBY_DB]: ['apps'] } as const
+type SharedName = keyof typeof SHARED
 
 /**
  * Открывает общую базу на одно действие.
@@ -237,15 +261,13 @@ type FamilyStores = { token: IDBObjectStore; repos: IDBObjectStore }
  * `VersionError`, то есть сосед ломается от обновления другого приложения.
  * Поэтому дальше — только добавление хранилищ и ключей.
  */
-function openFamily(): Promise<IDBDatabase> {
+function openShared(name: SharedName): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(FAMILY_DB)
+    const request = indexedDB.open(name)
 
     // Сюда попадает только свежая база: без номера версия не поднимается.
     request.onupgradeneeded = () => {
-      const database = request.result
-      database.createObjectStore('token', { keyPath: 'key' })
-      database.createObjectStore('repos', { keyPath: 'key' })
+      for (const store of SHARED[name]) request.result.createObjectStore(store, { keyPath: 'key' })
     }
 
     request.onsuccess = () => {
@@ -254,29 +276,37 @@ function openFamily(): Promise<IDBDatabase> {
       resolve(database)
     }
 
-    request.onerror = () => reject(request.error ?? new Error('Общая база семьи не открылась'))
+    request.onerror = () => reject(request.error ?? new Error(`Общая база ${name} не открылась`))
     // `onblocked` — не ошибка: соседние соединения живут одно действие,
     // запрос их дождётся.
   })
 }
 
 /** Открыл — одна транзакция — закрыл (Я-35): долгого соединения нет. */
-async function inFamily<T>(
+async function inShared<T>(
+  name: SharedName,
   mode: IDBTransactionMode,
-  work: (stores: FamilyStores) => Promise<T>,
+  work: (tx: IDBTransaction) => Promise<T>,
 ): Promise<T> {
-  const database = await openFamily()
+  const database = await openShared(name)
   try {
-    const tx = database.transaction(['token', 'repos'], mode)
+    const tx = database.transaction(SHARED[name], mode)
     const done = finished(tx)
     // Упавшая работа отменяет транзакцию — ошибка уйдёт от `work`, не отсюда.
     done.catch(() => {})
-    const result = await work({ token: tx.objectStore('token'), repos: tx.objectStore('repos') })
+    const result = await work(tx)
     await done
     return result
   } finally {
     database.close()
   }
+}
+
+function inFamily<T>(
+  mode: IDBTransactionMode,
+  work: (stores: { token: IDBObjectStore; repos: IDBObjectStore }) => Promise<T>,
+): Promise<T> {
+  return inShared(FAMILY_DB, mode, (tx) => work({ token: tx.objectStore('token'), repos: tx.objectStore('repos') }))
 }
 
 async function valueOf(store: IDBObjectStore, key: string): Promise<string | null> {
@@ -394,6 +424,27 @@ export const family = {
   },
 }
 
+/**
+ * Общая база `nearby` (Я-58). Что в ней лежит и как это читать —
+ * `core/nearby.ts`: сосед бывает на другом ядре, поэтому значение здесь
+ * неизвестного вида и проверяется при чтении.
+ */
+export const nearby = {
+  /** По `dbName` приложения. */
+  async read(): Promise<Record<string, unknown>> {
+    return inShared(NEARBY_DB, 'readonly', async (tx) => {
+      const rows = await req<{ key: string; value: unknown }[]>(tx.objectStore('apps').getAll())
+      return Object.fromEntries(rows.map(({ key, value }) => [key, value]))
+    })
+  },
+
+  async put(dbName: string, value: unknown): Promise<void> {
+    await inShared(NEARBY_DB, 'readwrite', async (tx) => {
+      tx.objectStore('apps').put({ key: dbName, value })
+    })
+  },
+}
+
 // ─── База приложения ───────────────────────────────────────────────────────
 
 /**
@@ -472,10 +523,21 @@ export function createDb<R extends StoreMap>(
 
   let connection: Promise<IDBDatabase> | null = null
 
+  /** Метка базы, которую эта страница уже открывала; null — ещё не открывала. */
+  let known: string | null = null
+  /** Открывала, а метка не записалась: место кончилось. */
+  const UNMARKED = ''
+  /** Базу стёрли: такой метки нет ни у какой, и страница больше ничего не примет. */
+  const LOST = 'стёрта'
+
+  /** Закрытые соединения: закрыть могут раньше, чем открывший начал работать. */
+  const gone = new WeakSet<IDBDatabase>()
+
   function open(): Promise<IDBDatabase> {
     if (connection) return connection
 
-    connection = new Promise<IDBDatabase>((resolve, reject) => {
+    let created = false
+    const mine: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(name, config.schemaVersion)
 
       request.onupgradeneeded = (event) => {
@@ -484,6 +546,7 @@ export function createDb<R extends StoreMap>(
           reject(new Error('Обновление базы без транзакции'))
           return
         }
+        created = event.oldVersion === 0
         upgrade(request.result, tx, event.oldVersion)
         if (demo && event.oldVersion === 0) {
           try {
@@ -504,23 +567,75 @@ export function createDb<R extends StoreMap>(
       }
       request.onblocked = () =>
         reject(new Error('База занята другой вкладкой приложения. Закройте её и обновите страницу.'))
+    }).then((database) => sameBase(database, created))
+    connection = mine
+
+    // Провал не кешируем: следующий вызов должен попробовать заново. Открытое
+    // тем временем другое соединение — не наше, его не трогаем.
+    mine.catch(() => {
+      if (connection === mine) connection = null
     })
 
-    // Провал не кешируем: следующий вызов должен попробовать заново.
-    connection.catch(() => {
-      connection = null
-    })
+    return mine
+  }
 
-    return connection
+  /**
+   * Та ли это база, что была. Стёртую открытие заводит заново пустой — здесь
+   * или в другой вкладке, — и проход отправил бы пустоту на сервер поверх
+   * настоящих файлов. Метку ставит первый, кто открыл базу без неё.
+   *
+   * Не записалась — кончилось место — работаем без неё: прочитать и выгрузить
+   * копию данных человек обязан мочь. Тогда чужой считается только база,
+   * заведённая этим же открытием.
+   *
+   * Соединение могли закрыть раньше, чем оно пригодилось: страница и работник
+   * новой версии стартуют разом. Тогда открываем заново.
+   */
+  async function sameBase(database: IDBDatabase, created: boolean): Promise<IDBDatabase> {
+    if (gone.has(database)) return open()
+    let id: string | undefined
+    try {
+      id = await markOf(database)
+    } catch (error) {
+      if (gone.has(database)) return open()
+      if (known !== null && known !== UNMARKED) throw error
+    }
+
+    if (known !== null && (created || (known !== UNMARKED && known !== id))) {
+      known = LOST
+      database.close()
+      throw wiped()
+    }
+    known = id ?? UNMARKED
+    return gone.has(database) ? open() : database
+  }
+
+  /** Метка базы; нет — ставит. */
+  async function markOf(database: IDBDatabase): Promise<string> {
+    const tx = database.transaction('meta', 'readwrite')
+    const store = tx.objectStore('meta')
+    const row = await req<{ value: string } | undefined>(store.get(BASE_ID))
+    const id = row?.value ?? ulid()
+    if (!row) store.put({ key: BASE_ID, value: id })
+    await finished(tx)
+    return id
   }
 
   /**
    * Другая вкладка запросила версию выше. Не отпустим соединение —
    * её обновление зависнет молча, и она останется на старой схеме.
+   *
+   * Закрыл сам браузер — следующее обращение откроет базу заново, иначе каждая
+   * запись отказывала бы до перезапуска. Стёртую не примет: `sameBase`.
    */
   function yielding(database: IDBDatabase): IDBDatabase {
     database.onversionchange = () => {
       database.close()
+      gone.add(database)
+      connection = null
+    }
+    database.onclose = () => {
+      gone.add(database)
       connection = null
     }
     return database
@@ -599,6 +714,7 @@ export function createDb<R extends StoreMap>(
       ;(await connection).close()
       connection = null
     }
+    known = null
 
     return new Promise((resolve, reject) => {
       const skipped: string[] = []
@@ -1142,10 +1258,12 @@ export function createDb<R extends StoreMap>(
 
     /** Закрывает соединение. Нужно тестам и переключению вкладок. */
     async close(): Promise<void> {
-      if (!connection) return
-      const database = await connection
-      database.close()
-      connection = null
+      try {
+        if (connection) (await connection).close()
+      } finally {
+        connection = null
+        known = null
+      }
     },
   }
 }

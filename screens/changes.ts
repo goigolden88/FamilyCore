@@ -47,3 +47,10 @@ export function unseenChanges(
 export function latestChange(changes: readonly Change[]): number {
   return changes.at(-1)?.id ?? 0
 }
+
+/** Столько непрочитанных — уже строкой со счётом, а не списком (Я-59). */
+export const MANY_CHANGES = 3
+
+export function manyChanges(show: readonly Change[]): boolean {
+  return show.length >= MANY_CHANGES
+}

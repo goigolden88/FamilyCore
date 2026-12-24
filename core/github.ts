@@ -46,6 +46,20 @@ const EXPIRY_HEADER = 'github-authentication-token-expiration'
  */
 const FRESH: RequestInit = { cache: 'no-store' }
 
+/**
+ * Сколько ждать один запрос вместе с телом. Без предела зависшая сеть держит
+ * «Синхронизирую…» до перезапуска: второй проход ждёт первого. Большому телу
+ * сверх этого — `SLOWEST`: повтор качает с нуля, и не успевшее раз не успело
+ * бы никогда.
+ *
+ * Оборвать безопасно на любом шаге: до сдвига ветки на сервере не меняется
+ * ничего, а потерянный ответ на сдвиг следующий проход распознаёт как своё.
+ */
+export const REQUEST_LIMIT_MS = 120_000
+
+/** Самая медленная связь, на которой обмен обязан сойтись, — байт в миллисекунду. */
+const SLOWEST = 2
+
 /** Файл в дереве. Обычный блоб, ничего исполняемого. */
 const BLOB_MODE = '100644'
 
@@ -74,6 +88,8 @@ export type TreeEntry = {
   /** Отпечаток содержимого. Совпал — файл не менялся, скачивать незачем. */
   sha: string
   type: 'blob' | 'tree' | 'commit'
+  /** Байт в файле; у каталогов нет. */
+  size?: number
 }
 
 /** Файл на отправку. Содержимое — обычный текст, base64 не нужен. */
@@ -95,16 +111,19 @@ export class GitHubError extends Error {
   readonly conflict: boolean
   /** Токен не принят. Самая вероятная причина — вышел срок, выбранный при выпуске. */
   readonly badToken: boolean
+  /** Вышел предел запроса. Сеть при этом есть, и её возвращения ждать нечего — повторить самим. */
+  readonly slow: boolean
 
   constructor(
     message: string,
-    options: { status?: number; conflict?: boolean; badToken?: boolean } = {},
+    options: { status?: number; conflict?: boolean; badToken?: boolean; slow?: boolean } = {},
   ) {
     super(message)
     this.name = 'GitHubError'
     this.status = options.status ?? 0
     this.conflict = options.conflict ?? false
     this.badToken = options.badToken ?? false
+    this.slow = options.slow ?? false
   }
 }
 
@@ -169,11 +188,21 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
   const base = `${API}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
   let tokenExpiry: string | null = null
 
-  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  /** Размеры файлов по отпечатку — из дерева. */
+  const sizes = new Map<string, number>()
+
+  /** `incoming` — сколько байт ждать в ответе, если их много. */
+  async function call<T>(path: string, init: RequestInit = {}, incoming = 0): Promise<T> {
     let response: Response
+    // Кириллица — два байта на знак; считать точно — значит держать копию тела.
+    const outgoing = typeof init.body === 'string' ? init.body.length * 2 : 0
+    const limit = REQUEST_LIMIT_MS + Math.round((outgoing + incoming) / SLOWEST)
+    // Старый браузер предела не умеет — там всё как прежде.
+    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(limit) : null
     try {
       response = await fetch(`${base}${path}`, {
         ...init,
+        signal,
         headers: {
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
@@ -183,8 +212,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
         },
       })
     } catch {
-      // Сюда попадает только обрыв связи: HTTP-ошибка приходит обычным ответом.
-      throw new GitHubError('Нет связи с GitHub. Отправка отложена до сети')
+      throw lost(signal)
     }
 
     const expiry = response.headers.get(EXPIRY_HEADER)
@@ -193,7 +221,23 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
     if (!response.ok) throw await explain(response)
 
     if (response.status === 204) return undefined as T
-    return (await response.json()) as T
+    try {
+      return (await response.json()) as T
+    } catch (error) {
+      if (signal?.aborted) throw lost(signal)
+      throw error
+    }
+  }
+
+  /** Ответа нет вовсе — обрыв связи или вышел предел: HTTP-ошибка приходит обычным ответом. */
+  function lost(signal: AbortSignal | null): GitHubError {
+    const slow = signal?.aborted ?? false
+    return new GitHubError(
+      slow
+        ? 'GitHub не отвечает: связь слишком медленная. Отправка отложена'
+        : 'Нет связи с GitHub. Отправка отложена до сети',
+      { slow },
+    )
   }
 
   /** Ответ сервера → ошибка с текстом, по которому понятно, что делать. */
@@ -312,12 +356,14 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
             'Такого объёма данных здесь быть не должно — разберись руками.',
         )
       }
+      for (const { sha, size } of raw.tree) sizes.set(sha, size ?? 0)
       return raw.tree.filter((entry) => entry.type === 'blob')
     },
 
     /** Содержимое файла по отпечатку. */
     async blob(sha: string): Promise<string> {
-      const raw = await call<{ content: string; encoding: string }>(`/git/blobs/${sha}`)
+      // В ответе — base64 с переносами: на треть с лишним больше файла.
+      const raw = await call<{ content: string; encoding: string }>(`/git/blobs/${sha}`, {}, (sizes.get(sha) ?? 0) * 1.4)
       if (raw.encoding !== 'base64') {
         throw new GitHubError(`Неизвестная кодировка файла: ${raw.encoding}`)
       }

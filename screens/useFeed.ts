@@ -48,9 +48,16 @@ export function useFeed<R extends StoreMap>(feedItems: FeedBuilder<R>): Feed {
     }
 
     void load()
-    const unsubscribe = db.onChange(() => void load())
+    // Обмен — событие на каждый файл: по каждому перечитывать всю базу незачем,
+    // а «В этот день» (Я-57) держит ленту и на главном экране.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = db.onChange(() => {
+      clearTimeout(timer)
+      timer = setTimeout(() => void load(), 100)
+    })
     return () => {
       cancelled = true
+      clearTimeout(timer)
       unsubscribe()
     }
   }, [db])

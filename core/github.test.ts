@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { GitHubError, blobSha, createClient, parseRepo } from './github.ts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { GitHubError, REQUEST_LIMIT_MS, blobSha, createClient, parseRepo } from './github.ts'
 import type { RepoRef } from './github.ts'
 
 const REPO: RepoRef = { owner: 'goigolden88', name: 'polka-data', branch: 'main' }
@@ -351,5 +351,67 @@ describe('кеш браузера', () => {
     await api.tree('c1')
     await api.blob('b1')
     expect(calls.map((call) => call.cache)).toEqual(['no-store', 'no-store', undefined, undefined])
+  })
+})
+
+describe('предел времени запроса', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  /** Срок запроса — в руках теста. */
+  function hung(fetch: (signal: AbortSignal) => Promise<Response>) {
+    const limit = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(limit.signal)
+    const api = createClient({
+      repo: REPO,
+      token: 'ghp_secret',
+      fetch: ((_url: string, init: RequestInit) => fetch(init.signal as AbortSignal)) as unknown as typeof globalThis.fetch,
+    })
+    return { api, timeout, expire: () => limit.abort(new DOMException('вышел', 'TimeoutError')) }
+  }
+  const never = (signal: AbortSignal) =>
+    new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+
+  it('ответа нет — ошибка словами, а не вечное ожидание', async () => {
+    const { api, timeout, expire } = hung(never)
+    const head = api.head()
+    expire()
+    await expect(head).rejects.toThrow('GitHub не отвечает: связь слишком медленная. Отправка отложена')
+    expect(timeout).toHaveBeenCalledWith(REQUEST_LIMIT_MS)
+  })
+
+  it('оборвалось на теле ответа — те же слова', async () => {
+    const { api, expire } = hung(async (signal) => {
+      const response = new Response('{}')
+      response.json = () => never(signal)
+      return response
+    })
+    const head = api.head()
+    await Promise.resolve()
+    expire()
+    await expect(head).rejects.toThrow('GitHub не отвечает')
+  })
+
+  it('большому файлу — больше времени: предел растёт с размером, что отправлять, что скачивать', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    const { api } = client({
+      '/git/trees/': { body: { tree: [{ path: 'a.json', sha: 'big', type: 'blob', size: 1_500_000 }, { path: 'b.json', sha: 'small', type: 'blob', size: 100 }] } },
+      '/git/trees': { body: { sha: 't' } },
+      '/git/commits': { body: { sha: 'c' } },
+      '/git/blobs/': { body: { content: toBase64('[]'), encoding: 'base64' } },
+    })
+    const last = () => timeout.mock.calls.at(-1)?.[0] ?? 0
+
+    await api.tree('c1')
+    expect(last()).toBe(REQUEST_LIMIT_MS)
+    await api.blob('small')
+    expect(last()).toBeLessThan(REQUEST_LIMIT_MS + 1000)
+    // Два мегабайта base64 — и при трёх килобайтах в секунду должны успеть.
+    await api.blob('big')
+    expect(last()).toBeGreaterThan((1_500_000 * 4) / 3 / 3)
+
+    // Кириллица: семьсот тысяч букв — вдвое больше байт. Коммит — уже мелочь.
+    await api.commit({ parent: 'c1', files: [{ path: 'a.json', content: 'ы'.repeat(700_000) }], message: 'x' })
+    expect(timeout.mock.calls.at(-2)?.[0]).toBeGreaterThan(1_400_000 / 3)
+    expect(last()).toBeLessThan(REQUEST_LIMIT_MS + 1000)
   })
 })

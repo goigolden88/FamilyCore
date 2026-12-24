@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
-import { IDBFactory } from 'fake-indexeddb'
+import { forceCloseDatabase, IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { steps } from '../testing/github.ts'
 import { shelf, shelfConfig, type Session, type Shelf } from '../testing/shelf.ts'
 import { createDb } from './db.ts'
 import { checkConfig, LOCAL_STORES } from './model.ts'
@@ -770,6 +771,28 @@ describe('постоянное хранилище', () => {
   })
 })
 
+describe('соединение закрыл сам браузер', () => {
+  it('следующая запись открывает базу заново, прежнее на месте', async () => {
+    const opened: IDBDatabase[] = []
+    const factory = globalThis.indexedDB
+    const open = factory.open.bind(factory)
+    vi.spyOn(factory, 'open').mockImplementation((...args) => {
+      const request = open(...args)
+      request.addEventListener('success', () => opened.push(request.result))
+      return request
+    })
+    await db.put('shelves', item('i1'))
+
+    // Тип у подделки описан как класс, а нужна сама база.
+    forceCloseDatabase(opened[0] as never)
+    await pause()
+
+    await db.put('shelves', item('i2'))
+    expect((await db.getAll('shelves')).map(({ id }) => id)).toEqual(['i1', 'i2'])
+    expect(opened).toHaveLength(2)
+  })
+})
+
 describe('схема базы', () => {
   it('заводит все хранилища и индексы, на которых держится остальное', async () => {
     await db.ready()
@@ -968,6 +991,24 @@ describe('страница прежней версии при базе ново�
       expect((await next.get('shelves', 'i1'))?.name).toBe('Чтение')
     } finally {
       await next.close()
+    }
+  })
+
+  it('стартуют разом: новая уводит соединение на любом шаге открытия — прежняя открывает заново', async () => {
+    await db.put('shelves', item('i1'))
+    for (let delay = 0; delay < 25; delay += 1) {
+      const page = createDb(shelf)
+      const next = createDb(shelfConfig({ schemaVersion: delay + 2, migrations: [step({ to: delay + 2 })] }))
+      try {
+        const reading = page.getAll('shelves').then((rows) => rows.length, (error: unknown) => String(error))
+        await steps(delay)
+        const [read] = await Promise.all([reading, next.ready()])
+        expect(read, `шаг ${delay}`).toBe(1)
+        expect((await page.getAll('shelves')).length).toBe(1)
+      } finally {
+        await page.close()
+        await next.close()
+      }
     }
   })
 

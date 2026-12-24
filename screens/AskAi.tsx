@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  ASK_SPANS,
-  DEFAULT_ASK_SPAN,
   OWN_QUESTION,
   TELEGRAM_LIMIT,
+  askChoice,
   askFileName,
   askPeriod,
+  askSpans,
   askText,
   questionText,
   sizeText,
+  type AskManual,
   type AskQuestion,
-  type AskSpan,
 } from '../core/ask.ts'
 import { today, type Period } from '../core/dates.ts'
 import { useCore } from '../ui/core.tsx'
@@ -29,11 +29,15 @@ export type AskAiProps = {
   /**
    * Markdown приложения за период и разделы — тот же, что у его выгрузки.
    * Без `sections` список разделов пуст: приложение выгружает всё.
+   * «Всё время» — `isAllTime(period)`: тогда выгрузка без периода (Я-60).
    */
   markdown: (period: Period, sections: readonly string[]) => Promise<string>
   /** Чего приложение не знает — строкой в шапку данных (Я-50, п. 1). */
   unknown?: string
 }
+
+/** Период и разделы человек не трогал — их задаёт вопрос (Я-60). */
+const UNTOUCHED: AskManual = { span: null, sections: null }
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : 'Неизвестная ошибка'
@@ -53,14 +57,14 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
   const { config } = useCore()
   const [chosen, setChosen] = useState(questions[0]?.id ?? OWN_QUESTION)
   const [own, setOwn] = useState('')
-  const [span, setSpan] = useState<AskSpan>(DEFAULT_ASK_SPAN)
-  const [picked, setPicked] = useState<string[]>(() => sections.map((each) => each.id))
+  const [manual, setManual] = useState<AskManual>(UNTOUCHED)
   const [data, setData] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
-  const [manual, setManual] = useState(false)
+  const [byHand, setByHand] = useState(false)
   const [busy, setBusy] = useState(false)
   const [sharable] = useState(canShareFiles)
+  const { span, sections: picked, fits } = askChoice(questions, chosen, sections, manual)
   const day = today()
   const period = useMemo(() => askPeriod(span, day), [span, day])
   const pickedKey = JSON.stringify(picked)
@@ -69,7 +73,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
   const read = useRef(markdown)
   read.current = markdown
 
-  // Данные — при смене периода или разделов; вопрос на них не влияет.
+  // Данные — при смене периода или разделов, выбраны они руками или вопросом.
   // Разделы есть, а сняты все — выгружать нечего, кнопки молчат (как в выгрузке markdown).
   const none = sections.length > 0 && picked.length === 0
 
@@ -97,7 +101,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
 
   function changed() {
     setNote('')
-    setManual(false)
+    setByHand(false)
   }
 
   async function copy() {
@@ -106,7 +110,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
     if (await copyText(text)) {
       setNote('Скопировано — вставь в беседу с ИИ.')
     } else {
-      setManual(true)
+      setByHand(true)
       setNote('Скопировать не вышло — выдели текст ниже вручную.')
     }
   }
@@ -176,7 +180,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
       <section className="block">
         <h2>Период</h2>
         <div className="chips" role="radiogroup" aria-label="Период">
-          {ASK_SPANS.map((each) => (
+          {askSpans(questions).map((each) => (
             <button
               key={each.span}
               type="button"
@@ -185,7 +189,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
               aria-checked={span === each.span}
               onClick={() => {
                 changed()
-                setSpan(each.span)
+                setManual({ ...manual, span: each.span })
               }}
             >
               {each.label}
@@ -205,7 +209,10 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
                   aria-pressed={on}
                   onClick={() => {
                     changed()
-                    setPicked(on ? picked.filter((id) => id !== each.id) : [...picked, each.id])
+                    setManual({
+                      ...manual,
+                      sections: on ? picked.filter((id) => id !== each.id) : [...picked, each.id],
+                    })
                   }}
                 >
                   {each.label}
@@ -213,6 +220,21 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
               )
             })}
           </div>
+        )}
+        {fits && (
+          <>
+            <p className="muted">Выбрано тобой. К этому вопросу подходит: {fits.text}.</p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                changed()
+                setManual(fits.manual)
+              }}
+            >
+              Выбрать подходящее
+            </button>
+          </>
         )}
       </section>
 
@@ -245,7 +267,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
         {error && <p className="error">{error}</p>}
         {/* Что уходит — видно целиком до отправки; не дался буфер — выделить руками. */}
         {text !== null &&
-          (manual ? (
+          (byHand ? (
             <pre className="prompt">{text}</pre>
           ) : (
             <Fold id="ai:text" title="Показать текст" sub folded>

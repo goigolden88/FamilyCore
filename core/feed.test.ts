@@ -7,6 +7,7 @@ import {
   filterFeed,
   groupFeed,
   normalize,
+  onThisDay,
   queryWords,
   recordsText,
   type FeedItem,
@@ -142,5 +143,48 @@ describe('escapeMarkdown', () => {
 
   it('переносы строк становятся пробелами — пункт списка не рвётся', () => {
     expect(escapeMarkdown('первая\nвторая\n\nтретья ')).toBe('первая вторая третья')
+  })
+})
+
+describe('onThisDay — Я-57', () => {
+  const spans = (items: FeedItem[], day: string) =>
+    onThisDay(items, day).map(({ label, shown }) => `${label}: ${ids(shown).join(', ')}`)
+
+  it('год, полгода и месяц назад — ровно в это число, давнее сверху', () => {
+    const items = ['2026-11-24', '2026-06-24', '2025-12-24', '2025-12-23', '2026-12-24', '2026-11'].map((date) => item(date))
+    expect(spans(items, '2026-12-24')).toEqual([
+      'Год назад: 2025-12-24',
+      'Полгода назад: 2026-06-24',
+      'Месяц назад: 2026-11-24',
+    ])
+  })
+
+  it('через границу года', () => {
+    expect(spans([item('2026-07-05'), item('2026-12-05')], '2027-01-05')).toEqual([
+      'Полгода назад: 2026-07-05',
+      'Месяц назад: 2026-12-05',
+    ])
+  })
+
+  it('нет записей — нет срока, нет ни одного — пусто', () => {
+    expect(onThisDay([item('2026-11-23'), item('2025-12'), item('')], '2026-12-24')).toEqual([])
+  })
+
+  it('числа в том месяце нет — срока нет: 28 февраля не повторяется четыре дня подряд', () => {
+    const items = [item('2026-02-28'), item('2025-09-30')]
+    expect(['2026-03-28', '2026-03-29', '2026-03-30', '2026-03-31'].map((day) => spans(items, day))).toEqual([
+      ['Месяц назад: 2026-02-28'],
+      [],
+      ['Полгода назад: 2025-09-30'],
+      [],
+    ])
+    expect(spans([item('2027-02-28')], '2028-02-29')).toEqual([])
+  })
+
+  it('не больше трёх в сроке, остальное — числом; порядок видов — приложения', () => {
+    const many = ['b', 'a', 'd', 'c'].map((id) => item('2026-11-24', { id, title: id, kind: id === 'd' ? 'first' : 'note' }))
+    const [month] = onThisDay(many, '2026-12-24', ['first', 'note'])
+    expect(ids(month?.shown ?? [])).toEqual(['d', 'a', 'b'])
+    expect(month?.rest).toBe(1)
   })
 })
