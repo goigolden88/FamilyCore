@@ -28,14 +28,16 @@
 
 import { nowIso, today } from './dates.ts'
 import type { DateStr } from './dates.ts'
-import { family } from './db.ts'
+import { family, nearby } from './db.ts'
 import type { Db, DirtyRef, StoreData, Ties } from './db.ts'
 import { GitHubError, blobSha, createClient, parseRepo } from './github.ts'
 import type { Client, RepoInfo } from './github.ts'
 import { META_PATH, README_PATH, createLayout, parseFile } from './layout.ts'
 import type { RepoFile } from './layout.ts'
 import type { AppConfig, StoreMap, StoreOf } from './model.ts'
+import { nearbyOf } from './nearby.ts'
 import { buildSummary, checkSummary, summaryFile } from './summary.ts'
+import type { Summary } from './summary.ts'
 
 // ─── Настройки ─────────────────────────────────────────────────────────────
 
@@ -163,6 +165,8 @@ export type Ports<R extends StoreMap = StoreMap> = {
   clearDirty: (refs: readonly DirtyRef<R>[]) => Promise<void>
   remembered: () => Promise<ShaByPath>
   remember: (shas: ShaByPath, commit: string | null) => Promise<void>
+  /** Показать срез соседям по устройству (Я-58). Не кидает. */
+  share?: (summary: Summary) => Promise<void>
 }
 
 /** Сколько раз перечитываем и сливаемся заново, проиграв гонку (Р-62 «Дневников»). */
@@ -398,9 +402,11 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     const files = layout.buildFiles(data, { merged })
     // README — только если его нет: есть — он человека (Р-69 «Делу Время»).
     if (tree[README_PATH] === undefined) files.push(layout.readmeFile())
-    const summary = summaryOf(data, day)
-    if (summary.file) files.push(summary.file)
-    const summaryError = summary.error
+    const { summary, error: summaryError } = summaryOf(data, day)
+    if (summary) {
+      files.push(summaryFile(summary))
+      await ports.share?.(summary)
+    }
     const upload = await planUpload(files, tree)
 
     if (upload.files.length === 0) {
@@ -432,17 +438,16 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
    * оставляют проход без среза, но не без синхронизации. Прежний срез
    * на сервере остаётся — с прежним днём расчёта, то есть честно несвежим.
    */
-  function summaryOf(data: StoreData<R>, day: DateStr): { file: RepoFile | null; error: string | null } {
-    if (!config.summary) return { file: null, error: null }
+  function summaryOf(data: StoreData<R>, day: DateStr): { summary: Summary | null; error: string | null } {
+    if (!config.summary) return { summary: null, error: null }
     try {
       const live = {} as StoreData<R>
       for (const store of config.stores) {
         Object.assign(live, { [store]: data[store].filter((record) => !record.deleted) })
       }
-      const summary = checkSummary(buildSummary(config.summary(live, day), data, day))
-      return { file: summaryFile(summary), error: null }
+      return { summary: checkSummary(buildSummary(config.summary(live, day), data, day)), error: null }
     } catch (error) {
-      return { file: null, error: error instanceof Error ? error.message : 'Неизвестная ошибка' }
+      return { summary: null, error: error instanceof Error ? error.message : 'Неизвестная ошибка' }
     }
   }
 
@@ -525,6 +530,21 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         await db.settings.set(KEYS.lastAt, nowIso())
         if (commit) await db.settings.set(KEYS.lastCommit, commit)
       },
+
+      share: (summary) =>
+        nearby.put(config.dbName, nearbyOf(config.name, import.meta.env.BASE_URL, summary)).catch(() => undefined),
+    }
+  }
+
+  /** До среза проход не дошёл — нет токена или сети. Соседям они не нужны, считаем здесь (Я-58). */
+  async function shareOffline(): Promise<void> {
+    if (!config.summary) return
+    try {
+      const ports = realPorts()
+      const { summary } = summaryOf(await ports.readAll(), today())
+      if (summary) await ports.share?.(summary)
+    } catch {
+      // Обмену это не ошибка: соседи покажут прежнее.
     }
   }
 
@@ -620,6 +640,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     lastBaseError = null
     if (!configured(current)) {
       await refreshStatus()
+      await shareOffline()
       return null
     }
 
@@ -665,6 +686,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         deferred: false,
       })
       await refreshStatus()
+      await shareOffline()
       return null
     }
   }

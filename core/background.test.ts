@@ -1,8 +1,8 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { shelf, type Shelf } from '../testing/shelf.ts'
-import { createDb } from './db.ts'
+import { shelf, shelfConfig, shelfSummary, type Shelf } from '../testing/shelf.ts'
+import { createDb, nearby } from './db.ts'
 import { blobSha } from './github.ts'
 import { createSync } from './sync.ts'
 
@@ -95,18 +95,18 @@ function github(next: () => number) {
 }
 
 /** Страница или работник: своё соединение и своё состояние прохода, база — общая. */
-async function context(base: IDBFactory) {
+async function context(base: IDBFactory, config = shelf) {
   globalThis.indexedDB = base
-  const db = createDb(shelf)
+  const db = createDb(config)
   await db.ready()
-  return { db, sync: createSync(shelf, db) }
+  return { db, sync: createSync(config, db) }
 }
 
-async function device() {
+async function device(config = shelf) {
   const base = new IDBFactory()
-  const page = await context(base)
+  const page = await context(base, config)
   await page.sync.saveConfig({ enabled: true, repo: 'me/data', token: 'github_pat_x' })
-  return { page, worker: await context(base) }
+  return { page, worker: await context(base, config) }
 }
 
 const shelfOf = (id: string, name: string): Shelf => ({ id, updatedAt: '', name, order: 0 })
@@ -185,5 +185,17 @@ describe('работник и открытая страница обменива
     await page.sync.syncNow()
     expect(server.text()).toContain('Записал и закрыл')
     expect(await page.db.listDirty()).toEqual([])
+  })
+
+  it('соседям по устройству работник кладёт уже с пришедшим (Я-58)', async () => {
+    vi.stubGlobal('fetch', github(random(1)).fetch)
+    const config = shelfConfig({ summary: shelfSummary })
+    const laptop = await device(config)
+    await laptop.page.db.put('books', { id: 'b', updatedAt: '', title: 'Без даты', addedOn: null })
+    await laptop.page.sync.syncNow()
+
+    const { worker } = await device(config)
+    await worker.sync.syncNow()
+    expect((await nearby.read()).polka).toMatchObject({ attention: [{ label: 'Книги без даты', count: 1 }] })
   })
 })

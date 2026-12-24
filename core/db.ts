@@ -227,7 +227,16 @@ export type Family = {
   repos: Record<string, string>
 }
 
-type FamilyStores = { token: IDBObjectStore; repos: IDBObjectStore }
+/**
+ * Вторая общая база (Я-58): что сейчас просит внимания в каждом приложении
+ * устройства. Отдельная, потому что в `family` хранилища не добавить: она
+ * открывается без номера версии (Я-40).
+ */
+export const NEARBY_DB = 'nearby'
+
+/** Хранилища общих баз. */
+const SHARED = { [FAMILY_DB]: ['token', 'repos'], [NEARBY_DB]: ['apps'] } as const
+type SharedName = keyof typeof SHARED
 
 /**
  * Открывает общую базу на одно действие.
@@ -237,15 +246,13 @@ type FamilyStores = { token: IDBObjectStore; repos: IDBObjectStore }
  * `VersionError`, то есть сосед ломается от обновления другого приложения.
  * Поэтому дальше — только добавление хранилищ и ключей.
  */
-function openFamily(): Promise<IDBDatabase> {
+function openShared(name: SharedName): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(FAMILY_DB)
+    const request = indexedDB.open(name)
 
     // Сюда попадает только свежая база: без номера версия не поднимается.
     request.onupgradeneeded = () => {
-      const database = request.result
-      database.createObjectStore('token', { keyPath: 'key' })
-      database.createObjectStore('repos', { keyPath: 'key' })
+      for (const store of SHARED[name]) request.result.createObjectStore(store, { keyPath: 'key' })
     }
 
     request.onsuccess = () => {
@@ -254,29 +261,37 @@ function openFamily(): Promise<IDBDatabase> {
       resolve(database)
     }
 
-    request.onerror = () => reject(request.error ?? new Error('Общая база семьи не открылась'))
+    request.onerror = () => reject(request.error ?? new Error(`Общая база ${name} не открылась`))
     // `onblocked` — не ошибка: соседние соединения живут одно действие,
     // запрос их дождётся.
   })
 }
 
 /** Открыл — одна транзакция — закрыл (Я-35): долгого соединения нет. */
-async function inFamily<T>(
+async function inShared<T>(
+  name: SharedName,
   mode: IDBTransactionMode,
-  work: (stores: FamilyStores) => Promise<T>,
+  work: (tx: IDBTransaction) => Promise<T>,
 ): Promise<T> {
-  const database = await openFamily()
+  const database = await openShared(name)
   try {
-    const tx = database.transaction(['token', 'repos'], mode)
+    const tx = database.transaction(SHARED[name], mode)
     const done = finished(tx)
     // Упавшая работа отменяет транзакцию — ошибка уйдёт от `work`, не отсюда.
     done.catch(() => {})
-    const result = await work({ token: tx.objectStore('token'), repos: tx.objectStore('repos') })
+    const result = await work(tx)
     await done
     return result
   } finally {
     database.close()
   }
+}
+
+function inFamily<T>(
+  mode: IDBTransactionMode,
+  work: (stores: { token: IDBObjectStore; repos: IDBObjectStore }) => Promise<T>,
+): Promise<T> {
+  return inShared(FAMILY_DB, mode, (tx) => work({ token: tx.objectStore('token'), repos: tx.objectStore('repos') }))
 }
 
 async function valueOf(store: IDBObjectStore, key: string): Promise<string | null> {
@@ -390,6 +405,27 @@ export const family = {
       if (repo !== '' && (await valueOf(stores.repos, dbName)) === null) {
         stores.repos.put({ key: dbName, value: repo })
       }
+    })
+  },
+}
+
+/**
+ * Общая база `nearby` (Я-58). Что в ней лежит и как это читать —
+ * `core/nearby.ts`: сосед бывает на другом ядре, поэтому значение здесь
+ * неизвестного вида и проверяется при чтении.
+ */
+export const nearby = {
+  /** По `dbName` приложения. */
+  async read(): Promise<Record<string, unknown>> {
+    return inShared(NEARBY_DB, 'readonly', async (tx) => {
+      const rows = await req<{ key: string; value: unknown }[]>(tx.objectStore('apps').getAll())
+      return Object.fromEntries(rows.map(({ key, value }) => [key, value]))
+    })
+  },
+
+  async put(dbName: string, value: unknown): Promise<void> {
+    await inShared(NEARBY_DB, 'readwrite', async (tx) => {
+      tx.objectStore('apps').put({ key: dbName, value })
     })
   },
 }
