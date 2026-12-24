@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { latestChange, unseenChanges, type Change } from './changes.ts'
+import { latestChange, manyChanges, unseenChanges, type Change } from './changes.ts'
 
 // Из `src/changes.test.ts` «Делу Время» с d86f0aa — часть про механику.
 // Проверки самого списка (id подряд, даты, пустые строки) остаются
@@ -32,5 +32,22 @@ describe('что показать после обновления', () => {
   it('«Понятно» пишет последний id; пустой список — ноль', () => {
     expect(latestChange(list)).toBe(3)
     expect(latestChange([])).toBe(0)
+  })
+})
+
+describe('списком или строкой со счётом — Я-59', () => {
+  const list: Change[] = Array.from({ length: 25 }, (_, i) => ({ id: i + 1, date: '2026-10-01', lines: ['правка'] }))
+  const many = (seen: number | null) => manyChanges(unseenChanges(list, seen, false).show)
+
+  it('после обычного обновления — одна-две записи — списком', () => {
+    expect([many(25), many(24), many(23)]).toEqual([false, false, false])
+  })
+
+  it('три и больше — строкой, сколько бы ни накопилось', () => {
+    expect([many(22), many(0)]).toEqual([true, true])
+  })
+
+  it('копия без отметки о прочитанном видит одну последнюю — списком', () => {
+    expect(many(null)).toBe(false)
   })
 })
