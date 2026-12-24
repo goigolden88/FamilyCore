@@ -15,7 +15,18 @@
  * тем же правилом ищут «Заметки».
  */
 
-import { formatDate, formatDateLong, formatMonth, isDateOrMonth, isDateStr, isMonthStr, plural } from './dates.ts'
+import {
+  addMonths,
+  formatDate,
+  formatDateLong,
+  formatMonth,
+  isDateOrMonth,
+  isDateStr,
+  isMonthStr,
+  monthOf,
+  plural,
+  type DateStr,
+} from './dates.ts'
 
 export type FeedItem<K extends string = string> = {
   kind: K
@@ -169,4 +180,43 @@ export function escapeMarkdown(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/([\\`*_[\]#|<>])/g, '\\$1')
+}
+
+// ─── В этот день (Я-57) ────────────────────────────────────────────────────
+
+/** Сколько строк показывает каждый срок; остальное — «и ещё N». */
+export const THEN_LIMIT = 3
+
+const SPANS = [
+  { months: 12, label: 'Год назад' },
+  { months: 6, label: 'Полгода назад' },
+  { months: 1, label: 'Месяц назад' },
+] as const
+
+export type Then = {
+  label: string
+  /** День, за который смотрели. */
+  day: DateStr
+  /** Что показать, в порядке ленты. */
+  shown: FeedItem[]
+  /** Сколько не влезло. */
+  rest: number
+}
+
+/**
+ * Что было в это же число год, полгода и месяц назад. Срока без записей
+ * в ответе нет; пусто — показывать нечего.
+ *
+ * Только точный день: запись, известная до месяца, «в этот день» не была.
+ * Числа в том месяце нет (31 марта — месяц назад) — нет и срока: взять
+ * последний день месяца значило бы четыре дня подряд показывать одно и то же.
+ */
+export function onThisDay(items: readonly FeedItem[], day: DateStr, order: readonly string[] = []): Then[] {
+  return SPANS.flatMap(({ months, label }) => {
+    const then = `${addMonths(monthOf(day), -months)}${day.slice(7)}`
+    if (!isDateStr(then)) return []
+    const found = items.filter((item) => item.date === then).sort((a, b) => compareFeed(a, b, order))
+    if (found.length === 0) return []
+    return [{ label, day: then, shown: found.slice(0, THEN_LIMIT), rest: Math.max(0, found.length - THEN_LIMIT) }]
+  })
 }
