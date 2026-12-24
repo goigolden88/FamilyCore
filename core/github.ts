@@ -48,13 +48,17 @@ const FRESH: RequestInit = { cache: 'no-store' }
 
 /**
  * Сколько ждать один запрос вместе с телом. Без предела зависшая сеть держит
- * «Синхронизирую…» до перезапуска: второй проход ждёт первого. С запасом —
- * большой файл по плохой связи обязан успеть, иначе он не уехал бы никогда.
+ * «Синхронизирую…» до перезапуска: второй проход ждёт первого. Большому телу
+ * сверх этого — `SLOWEST`: повтор качает с нуля, и не успевшее раз не успело
+ * бы никогда.
  *
  * Оборвать безопасно на любом шаге: до сдвига ветки на сервере не меняется
  * ничего, а потерянный ответ на сдвиг следующий проход распознаёт как своё.
  */
 export const REQUEST_LIMIT_MS = 120_000
+
+/** Самая медленная связь, на которой обмен обязан сойтись, — байт в миллисекунду. */
+const SLOWEST = 2
 
 /** Файл в дереве. Обычный блоб, ничего исполняемого. */
 const BLOB_MODE = '100644'
@@ -84,6 +88,8 @@ export type TreeEntry = {
   /** Отпечаток содержимого. Совпал — файл не менялся, скачивать незачем. */
   sha: string
   type: 'blob' | 'tree' | 'commit'
+  /** Байт в файле; у каталогов нет. */
+  size?: number
 }
 
 /** Файл на отправку. Содержимое — обычный текст, base64 не нужен. */
@@ -182,10 +188,17 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
   const base = `${API}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
   let tokenExpiry: string | null = null
 
-  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  /** Размеры файлов по отпечатку — из дерева. */
+  const sizes = new Map<string, number>()
+
+  /** `incoming` — сколько байт ждать в ответе, если их много. */
+  async function call<T>(path: string, init: RequestInit = {}, incoming = 0): Promise<T> {
     let response: Response
+    // Кириллица — два байта на знак; считать точно — значит держать копию тела.
+    const outgoing = typeof init.body === 'string' ? init.body.length * 2 : 0
+    const limit = REQUEST_LIMIT_MS + Math.round((outgoing + incoming) / SLOWEST)
     // Старый браузер предела не умеет — там всё как прежде.
-    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_LIMIT_MS) : null
+    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(limit) : null
     try {
       response = await fetch(`${base}${path}`, {
         ...init,
@@ -343,12 +356,14 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
             'Такого объёма данных здесь быть не должно — разберись руками.',
         )
       }
+      for (const { sha, size } of raw.tree) sizes.set(sha, size ?? 0)
       return raw.tree.filter((entry) => entry.type === 'blob')
     },
 
     /** Содержимое файла по отпечатку. */
     async blob(sha: string): Promise<string> {
-      const raw = await call<{ content: string; encoding: string }>(`/git/blobs/${sha}`)
+      // В ответе — base64 с переносами: на треть с лишним больше файла.
+      const raw = await call<{ content: string; encoding: string }>(`/git/blobs/${sha}`, {}, (sizes.get(sha) ?? 0) * 1.4)
       if (raw.encoding !== 'base64') {
         throw new GitHubError(`Неизвестная кодировка файла: ${raw.encoding}`)
       }
