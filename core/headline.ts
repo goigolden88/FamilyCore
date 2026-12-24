@@ -10,7 +10,7 @@
  * — на устройстве, в `settings`, а не в записях: с данными этого не случилось.
  */
 
-import { daysBetween, isDateStr, type DateStr } from './dates.ts'
+import { addDays, daysBetween, isDateStr, type DateStr } from './dates.ts'
 
 /**
  * Вид факта решает очередь и срок, а не вид записи приложения:
@@ -62,7 +62,7 @@ export type Fact = {
 /** Сказанное крупно столько дней крупно не повторяется. */
 export const REST_DAYS = 14
 
-/** Сколько дней подряд держит заголовок несделанное срочное. Дальше — первой строкой. */
+/** Сколько дней показа держит заголовок несделанное срочное. Дальше — первой строкой. */
 export const URGENT_DAYS = 7
 
 /** Столько дней без записей и без захода — перерыв: сначала не долги. */
@@ -77,6 +77,9 @@ export const HEADLINE_ROWS = 3
 /** Сколько дней помнить, что говорилось. Дольше — уже не повтор. */
 const KEEP_DAYS = 60
 
+/** Насколько часы могут отстать от себя же: полночь и другой часовой пояс — не порча памяти. */
+const CLOCK_DAYS = 2
+
 /** Память показа — в `settings` устройства, ключ `headline`. */
 export type HeadlineState = {
   /** День, на который выбрано. */
@@ -86,8 +89,12 @@ export type HeadlineState = {
   kind: FactKind | ''
   /** День после перерыва: порядок у него свой до полуночи. */
   quiet: boolean
-  /** Что говорилось крупно: `from` — с какого дня подряд, `day` — когда в последний раз. */
-  shown: Record<string, { from: DateStr; day: DateStr }>
+  /**
+   * Что говорилось крупно: `day` — когда в последний раз, `days` — сколько
+   * дней. Дней показа, а не от первого до последнего: день, когда приложение
+   * не открывали, фразу не заездил.
+   */
+  shown: Record<string, { day: DateStr; days: number }>
   /** Последний заданный вопрос. */
   asked: { day: DateStr; id: string } | null
   /** «Не сейчас»: до какого дня факт спрятан. */
@@ -95,7 +102,7 @@ export type HeadlineState = {
 }
 
 export type Headline<F extends Fact = Fact> = {
-  /** Что крупно. Null — фактов нет, и блока нет. */
+  /** Что крупно. Null — сказать нечего; строки тогда — только сделанное здесь (`keep`). */
   lead: F | null
   rows: F[]
   /** Что не влезло. */
@@ -132,16 +139,17 @@ function record(value: unknown): Record<string, unknown> {
 function readState(value: unknown, day: DateStr): HeadlineState {
   const { day: was, lead, kind, quiet, shown, asked, later } = record(value)
   const said = Object.entries(record(shown)).flatMap(([id, each]) => {
-    const { from, day: last } = record(each)
+    const { day: last, days } = record(each)
     const ago = passed(last, day)
     if (ago === null || ago > KEEP_DAYS) return []
-    return [[id, { from: passed(from, day) === null ? last : from, day: last }] as [string, { from: DateStr; day: DateStr }]]
+    const count = typeof days === 'number' && days >= 1 ? days : 1
+    return [[id, { day: last, days: count }] as [string, { day: DateStr; days: number }]]
   })
   const hidden = Object.entries(record(later)).filter((each): each is [string, DateStr] => {
     const until = each[1]
     if (typeof until !== 'string' || !isDateStr(until)) return false
     const left = daysBetween(day, until)
-    return left > 0 && left <= ASK_LATER_DAYS
+    return left > 0 && left <= ASK_LATER_DAYS + CLOCK_DAYS
   })
   const question = record(asked)
   return {
@@ -152,10 +160,21 @@ function readState(value: unknown, day: DateStr): HeadlineState {
     shown: Object.fromEntries(said),
     asked:
       typeof question.id === 'string' && passed(question.day, day) !== null
-        ? { id: question.id, day: question.day as DateStr }
+        ? { day: question.day as DateStr, id: question.id }
         : null,
     later: Object.fromEntries(hidden),
   }
+}
+
+/**
+ * Память с «Не сейчас» на факт `id`; `hide: false` — передумали. Правится то,
+ * что лежит в настройках в эту минуту, а не прочитанное утром: в соседнем окне
+ * могли спрятать другой вопрос.
+ */
+export function putOff(saved: unknown, day: DateStr, id: string, hide: boolean): HeadlineState {
+  const state = readState(saved, day)
+  const { [id]: _, ...later } = state.later
+  return { ...state, later: hide ? { ...later, [id]: addDays(day, ASK_LATER_DAYS) } : later }
 }
 
 /**
@@ -199,15 +218,24 @@ function compare(a: Fact, b: Fact): number {
 function isFresh(fact: Fact, state: HeadlineState, day: DateStr): boolean {
   const said = state.shown[fact.id]
   if (said === undefined || daysBetween(said.day, day) >= REST_DAYS) return true
-  return fact.kind === 'urgent' && daysBetween(said.from, day) < URGENT_DAYS
+  return fact.kind === 'urgent' && (said.day === day || said.days < URGENT_DAYS)
 }
 
-function pickLead<F extends Fact>(sorted: readonly F[], state: HeadlineState, day: DateStr, quiet: boolean): F | null {
+function pickLead<F extends Fact>(
+  sorted: readonly F[],
+  state: HeadlineState,
+  day: DateStr,
+  quiet: boolean,
+  keep: ReadonlySet<string>,
+): F | null {
+  const lead = state.day === day ? sorted.find((fact) => fact.id === state.lead) : undefined
+  // Сделанное и отложенное стоит там, где стояло, но новостью не становится.
+  const alive = sorted.filter((fact) => !keep.has(fact.id))
   // Мелкое — крупно, только если другого нет вовсе.
-  const big = sorted.filter((fact) => !fact.small)
-  const pool = big.length > 0 ? big : sorted
+  const big = alive.filter((fact) => !fact.small)
+  const pool = big.length > 0 ? big : alive
 
-  const held = state.day === day ? pool.find((fact) => fact.id === state.lead) : undefined
+  const held = lead !== undefined && (keep.has(lead.id) || pool.includes(lead)) ? lead : undefined
   const fresh = pool.filter((fact) => isFresh(fact, state, day))
   if (held !== undefined) {
     // Держится весь день: перерисовка — не повод говорить другое. Повод — срочное.
@@ -242,30 +270,32 @@ function pickAsk(visible: readonly Fact[], all: readonly Fact[], state: Headline
   return (found.find((fact) => fact.id !== state.asked?.id) ?? found[0])?.id ?? null
 }
 
+const NONE: ReadonlySet<string> = new Set()
+
 /**
  * Заголовок дня.
  *
  * `saved` — что лежит в настройках, как есть; `lastEntry` — день последней
  * записи человека, если приложение его знает: по нему узнаётся перерыв.
- * `keep` — id фактов, на чьё «Не сейчас» только что нажали: пока не ушли
- * с экрана, строка стоит на месте.
+ * `keep` — id сделанного и отложенного здесь же (`standing`): пока не ушли
+ * с экрана, строка стоит на месте, но заголовком уже не станет.
  */
 export function chooseHeadline<F extends Fact>(
   facts: readonly F[],
   day: DateStr,
   saved: unknown,
-  { lastEntry = null, keep }: { lastEntry?: DateStr | null; keep?: ReadonlySet<string> } = {},
+  { lastEntry = null, keep = NONE }: { lastEntry?: DateStr | null; keep?: ReadonlySet<string> } = {},
 ): Headline<F> {
   const state = readState(saved, day)
   const quiet = state.day === day ? state.quiet : isQuiet(state, day, lastEntry)
   const sorted = trueToday(facts, day)
-    .filter((fact) => !fact.ask || state.later[fact.id] === undefined || keep?.has(fact.id))
+    .filter((fact) => !fact.ask || state.later[fact.id] === undefined || keep.has(fact.id))
     .sort(compare)
 
-  const lead = pickLead(sorted, state, day, quiet)
+  const lead = pickLead(sorted, state, day, quiet, keep)
   // Пустой миг — базу ещё читают, всё сделано — память не трогает: вернулись
   // те же факты, вернётся и заголовок.
-  if (lead === null) return { lead, rows: [], rest: [], ask: null, state }
+  if (lead === null) return { lead, rows: sorted, rest: [], ask: null, state }
   // Запасное строкой не нужно, а вывод, сказанный крупно, — уже сказан.
   const others = sorted.filter(
     (fact) =>
@@ -274,7 +304,11 @@ export function chooseHeadline<F extends Fact>(
       !(fact.kind === 'insight' && !fact.ask && !isFresh(fact, state, day)),
   )
   const room = others.length <= HEADLINE_ROWS + 1 ? others.length : HEADLINE_ROWS
-  const rows = others.slice(0, room)
+  let rows = others.slice(0, room)
+  // Спрошенное сегодня — на виду: появилось срочное, и вопрос уехал бы
+  // в «Остальное» неотвеченным, а второго сегодня не зададут.
+  const asked = state.asked?.day === day ? others.slice(room).find((fact) => fact.id === state.asked?.id) : undefined
+  if (asked !== undefined) rows = [...rows.slice(0, -1), asked]
   const ask = pickAsk([lead, ...rows], sorted, state, day)
 
   const said = state.shown[lead.id]
@@ -282,16 +316,43 @@ export function chooseHeadline<F extends Fact>(
   return {
     lead,
     rows,
-    rest: others.slice(room),
+    rest: others.filter((fact) => !rows.includes(fact)),
     ask,
     state: {
       day,
       lead: lead.id,
       kind: lead.kind,
       quiet,
-      shown: { ...state.shown, [lead.id]: { from: again ? said.from : day, day } },
+      shown: { ...state.shown, [lead.id]: { day, days: again ? said.days + (said.day === day ? 0 : 1) : 1 } },
       asked: ask === null ? state.asked : { day, id: ask },
       later: state.later,
     },
   }
+}
+
+// ─── Сделанное здесь ───────────────────────────────────────────────────────
+
+/**
+ * Нажатое в блоке: дело или «Не сейчас» (`action` нет). `day` — день тапа:
+ * сделанное в 23:59 на завтра не переходит. `undone` — уже отменили, но
+ * приложение ещё не перечитало записи.
+ */
+export type Done<F extends Fact = Fact> = { fact: F; action: FactAction | null; day: DateStr; undone?: boolean }
+
+/**
+ * Что из нажатого стоит на месте — с «Отменить» вместо кнопок.
+ *
+ * Дело — только пока приложение факт не отдаёт: отдаёт — не сделано или уже
+ * отменено, и это снова обычный факт. Отложенное стоит в любом случае.
+ * `facts` — вместе с тем, чего у приложения уже нет.
+ */
+export function standing<F extends Fact>(
+  facts: readonly F[],
+  done: ReadonlyMap<string, Done<F>>,
+  day: DateStr,
+): { facts: F[]; stands: ReadonlyMap<string, Done<F>> } {
+  const present = new Set(facts.map(({ id }) => id))
+  const stands = new Map([...done].filter(([id, each]) => each.day === day && (each.action === null || !present.has(id))))
+  const gone = [...stands.values()].filter(({ fact }) => !present.has(fact.id)).map(({ fact }) => fact)
+  return { facts: [...facts, ...gone], stands }
 }

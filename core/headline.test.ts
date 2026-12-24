@@ -4,9 +4,12 @@ import {
   ASK_LATER_DAYS,
   chooseHeadline,
   HEADLINE_ROWS,
+  putOff,
   QUIET_DAYS,
   REST_DAYS,
+  standing,
   URGENT_DAYS,
+  type Done,
   type Fact,
   type FactKind,
 } from './headline.ts'
@@ -148,9 +151,26 @@ describe('смена заголовка', () => {
     expect(said).toEqual([...Array.from({ length: URGENT_DAYS }, () => 'u'), 'a', 'i'])
     const state = {
       day: addDays(DAY, -1), lead: 'u', kind: 'urgent', quiet: false, later: {}, asked: null,
-      shown: { u: { from: addDays(DAY, -URGENT_DAYS), day: addDays(DAY, -1) } },
+      shown: { u: { days: URGENT_DAYS, day: addDays(DAY, -1) } },
     }
     expect(ids(chooseHeadline(own, DAY, state).rows)[0]).toBe('u')
+  })
+
+  it('срочное: предел — по дням, когда его показали, а не по календарю', () => {
+    const own = [fact('u', 'urgent'), fact('s', 'spare')]
+    // Открыли раз, вернулись через восемь дней: сказано один раз, а не неделю подряд.
+    const once = chooseHeadline(own, DAY, undefined).state
+    const back = chooseHeadline(own, addDays(DAY, 8), once)
+    expect(back.lead?.id).toBe('u')
+    // Сколько раз ни открой за день — это один день.
+    let state = once
+    for (let n = 0; n < 20; n += 1) state = chooseHeadline(own, DAY, state).state
+    expect(state).toEqual(once)
+    // Неделю отстояло — через день не возвращается, а через две недели — снова новость.
+    let kept: unknown
+    for (let n = 0; n < URGENT_DAYS; n += 1) kept = chooseHeadline(own, addDays(DAY, n), kept).state
+    const lead = (n: number) => chooseHeadline(own, addDays(DAY, n), kept).lead?.id
+    expect([lead(URGENT_DAYS), lead(URGENT_DAYS + 1), lead(URGENT_DAYS - 1 + REST_DAYS)]).toEqual(['s', 's', 'u'])
   })
 
   it('один вывод на много долгов не повторяется через день', () => {
@@ -218,8 +238,88 @@ describe('вопрос', () => {
     expect(chooseHeadline([ask('q1')], DAY, saved, { keep: new Set(['q1']) }).lead?.id).toBe('q1')
     expect(chooseHeadline([ask('q1')], addDays(DAY, ASK_LATER_DAYS - 1), saved).lead).toBeNull()
     expect(chooseHeadline([ask('q1')], addDays(DAY, ASK_LATER_DAYS), saved).ask).toBe('q1')
+    // «Не сейчас» сразу после полуночи, и часы вернулись на вчера: срок — через восемь дней, тишина цела.
+    expect(chooseHeadline([ask('q1')], addDays(DAY, -1), saved).lead).toBeNull()
     // Без вопроса факт не прячется: спрятали вопрос, а не дело.
     expect(chooseHeadline([fact('q1')], DAY, saved).lead?.id).toBe('q1')
+  })
+})
+
+describe('вопрос дня на виду', () => {
+  it('спрошенное не уходит в «Остальное», что бы ни появилось днём', () => {
+    const facts = [fact('a', 'due', { weight: 2 }), fact('b', 'due', { weight: 1 }), fact('q', 'due', { ask: 'Ещё смотришь?' }), fact('z', 'insight')]
+    const now = chooseHeadline(facts, DAY, undefined)
+    expect(now.ask).toBe('q')
+    const more = [fact('u', 'urgent'), fact('u2', 'urgent'), fact('e', 'event'), ...facts]
+    const then = chooseHeadline(more, DAY, now.state)
+    expect(then.ask).toBe('q')
+    expect(ids(then.rows)).toEqual(['u2', 'e', 'q'])
+    expect(ids(then.rest)).toEqual(['a', 'b', 'z'])
+  })
+})
+
+describe('сделанное здесь', () => {
+  const act = { id: 'ok', label: 'Сделал' }
+  const did = (id: string, kind: FactKind = 'due', more: Partial<Done> = {}): [string, Done] => [
+    id,
+    { fact: fact(id, kind), action: act, day: DAY, ...more },
+  ]
+  /** Как в блоке: факты приложения, нажатое и память. */
+  const show = (facts: Fact[], done: [string, Done][], saved: unknown, day = DAY) => {
+    const { facts: all, stands } = standing(facts, new Map(done), day)
+    return { ...chooseHeadline(all, day, saved, { keep: new Set(stands.keys()) }), stands: [...stands.keys()] }
+  }
+
+  it('сделанное строкой заголовком не становится, хоть оно и важнее', () => {
+    const first = chooseHeadline([fact('u1', 'urgent', { weight: 1 }), fact('u2', 'urgent'), fact('d')], DAY, undefined)
+    expect(first.lead?.id).toBe('u1')
+    const now = show([fact('d')], [did('u2', 'urgent')], first.state)
+    expect(now.lead?.id).toBe('d')
+    expect(ids(now.rows)).toEqual(['u2'])
+    expect(now.state.shown).not.toHaveProperty('u2')
+  })
+
+  it('сделанный заголовок стоит, пока не ушли с экрана; ушли — следующее', () => {
+    const first = chooseHeadline([fact('a'), fact('s', 'spare')], DAY, undefined)
+    expect(show([fact('s', 'spare')], [did('a')], first.state)).toMatchObject({ lead: { id: 'a' }, stands: ['a'] })
+    expect(show([fact('s', 'spare')], [], first.state).lead?.id).toBe('s')
+  })
+
+  it('отменили, а записи ещё не перечитаны — заголовок и память те же; перечитаны — обычный факт', () => {
+    const facts = [fact('a'), fact('i', 'insight')]
+    const first = chooseHeadline(facts, DAY, undefined)
+    const undone = [did('a', 'due', { undone: true })]
+    const between = show(facts.slice(1), undone, first.state)
+    expect([between.lead?.id, between.state]).toEqual(['a', first.state])
+    const after = show(facts, undone, between.state)
+    expect([after.lead?.id, after.stands]).toEqual(['a', []])
+  })
+
+  it('дело, которое приложение всё ещё отдаёт, — не сделано', () => {
+    expect(show([fact('a')], [did('a')], undefined).stands).toEqual([])
+    expect(show([fact('a')], [did('a', 'due', { action: null })], undefined).stands).toEqual(['a'])
+  })
+
+  it('сделанное в 23:59 в новый день не переходит и сказанным назавтра не записано', () => {
+    const day = addDays(DAY, 1)
+    const now = show([fact('b')], [did('a', 'due', {}), did('c', 'due', { action: null })], undefined, day)
+    expect([now.lead?.id, ids(now.rows), now.stands]).toEqual(['b', [], []])
+    expect(Object.keys(now.state.shown)).toEqual(['b'])
+  })
+
+  it('осталось только сделанное строкой — крупно ничего, строка с «Отменить» на месте', () => {
+    const first = chooseHeadline([fact('e', 'event'), fact('a')], DAY, undefined)
+    const now = show([], [did('a')], first.state)
+    expect([now.lead, ids(now.rows), now.state]).toEqual([null, ['a'], first.state])
+  })
+
+  it('«Не сейчас» правит то, что лежит: чужое отложенное и выбранное целы', () => {
+    const own = chooseHeadline([fact('q1', 'due', { ask: '?' })], DAY, undefined).state
+    const other = { ...own, lead: 'x', later: { q2: addDays(DAY, 3), old: addDays(DAY, -1) } }
+    const saved = putOff(other, DAY, 'q1', true)
+    expect(saved).toEqual({ ...own, lead: 'x', later: { q2: addDays(DAY, 3), q1: addDays(DAY, ASK_LATER_DAYS) } })
+    expect(putOff(saved, DAY, 'q1', false).later).toEqual({ q2: addDays(DAY, 3) })
+    expect(putOff('мусор', DAY, 'q1', true).later).toEqual({ q1: addDays(DAY, ASK_LATER_DAYS) })
   })
 })
 

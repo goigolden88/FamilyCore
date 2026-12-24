@@ -60,7 +60,15 @@ export function TopBar({
       </div>
       <div className="topbar__tools">
         {children}
-        <div className="topbar__menu" ref={menu}>
+        <div
+          className="topbar__menu"
+          ref={menu}
+          // Табом ушли дальше — меню закрывается: за ним не видно, где фокус.
+          // Ушли из окна — `relatedTarget` пуст, меню остаётся.
+          onBlur={({ relatedTarget }) => {
+            if (relatedTarget !== null && !menu.current?.contains(relatedTarget)) setOpen(false)
+          }}
+        >
           <button
             ref={button}
             type="button"

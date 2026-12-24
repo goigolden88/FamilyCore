@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { addDays, type DateStr } from '../core/dates.ts'
-import { ASK_LATER_DAYS, chooseHeadline, type Fact, type FactAction } from '../core/headline.ts'
+import type { DateStr } from '../core/dates.ts'
+import { chooseHeadline, putOff, standing, type Done, type Fact, type FactAction } from '../core/headline.ts'
 import { useCore } from '../ui/core.tsx'
 import { notSaved, useOnce } from '../ui/once.ts'
-import { useToday } from '../ui/useToday.ts'
 
 /** Память показа — в `settings` устройства. */
 const KEY = 'headline'
 
-/** Сколько после сработавшего тапа следующий не считается: на месте кнопки встаёт «Отменить». */
+/** Сколько после сработавшего тапа следующий по той же строке не считается: на месте кнопки встаёт «Отменить». */
 const TAP_PAUSE_MS = 500
+
+/** Та же ли память: лежит она копией, сравнивать ссылки нечего. */
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 type Props<F extends Fact> = {
   /**
@@ -19,6 +21,12 @@ type Props<F extends Fact> = {
    * из неё и простоит до завтра.
    */
   facts: readonly F[] | null
+  /**
+   * День, на который собраны факты, — тот же, что у шапки (`useToday`). Свой
+   * день блок не берёт: в полночь вчерашние факты записались бы сказанными
+   * сегодня.
+   */
+  day: DateStr
   /** День последней записи человека: по нему узнаётся перерыв. */
   lastEntry?: DateStr | null
   /**
@@ -30,34 +38,52 @@ type Props<F extends Fact> = {
   onUndo?: (fact: F, action: string) => void | Promise<void>
 }
 
-/** Сделанное здесь стоит на месте, пока не ушли с экрана. `action` нет — «Не сейчас». */
-type Done<F> = { fact: F; action: FactAction | null }
-
 /**
  * «Заголовок» (Я-61) — первым на главном экране: одна крупная фраза, под ней
  * строки «число, фраза, что сделать», остальное — строкой со счётом. Что
  * сказать, решает приложение списком фактов, что из них крупно — ядро
  * (`core/headline.ts`). Фактов нет — блока нет.
  */
-export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUndo }: Props<F>) {
+export function Headline<F extends Fact>({ facts, day, lastEntry = null, onAct, onUndo }: Props<F>) {
   const { db } = useCore()
-  const day = useToday()
   /** `known: false` — память не прочитана: выбранное без неё пришлось бы менять на глазах. */
   const [saved, setSaved] = useState<{ known: boolean; value: unknown }>({ known: false, value: null })
   const [done, setDone] = useState<ReadonlyMap<string, Done<F>>>(new Map())
   const [open, setOpen] = useState(false)
   const [error, setError] = useState('')
   const { busy, once } = useOnce()
-  const lastTap = useRef(-Infinity)
+  const queue = useRef(Promise.resolve())
+  const lastTap = useRef({ id: '', at: -Infinity })
+  const block = useRef<HTMLElement>(null)
+  /** Чью строку нажали и чего ждём: её кнопки сменятся, и фокус пропадёт вместе с нажатой. */
+  const tapped = useRef<{ id: string; done: boolean } | null>(null)
+
+  /**
+   * Память правится поверх того, что лежит сейчас, а не что прочли утром:
+   * в соседнем окне могли уже выбрать на сегодня или нажать «Не сейчас».
+   * Правки — по очереди: вторая читает записанное первой.
+   */
+  function save(change: (current: unknown) => unknown): Promise<void> {
+    const run = async () => {
+      let current: unknown
+      try {
+        current = await db.settings.get(KEY)
+      } catch {
+        // Настройки не читаются — живём со своей памятью до перезапуска.
+        setSaved((was) => ({ known: true, value: change(was.value) }))
+        return
+      }
+      const value = change(current)
+      setSaved({ known: true, value })
+      // Не записалось — после перезапуска выберется заново, и только.
+      if (value !== current) await db.settings.set(KEY, value).catch(() => undefined)
+    }
+    queue.current = queue.current.then(run)
+    return queue.current
+  }
 
   useEffect(() => {
-    let alive = true
-    const read = () =>
-      void db.settings.get(KEY).then(
-        (value) => alive && setSaved({ known: true, value }),
-        // Не прочиталось — выбираем без памяти: повтор лучше пустого места.
-        () => alive && setSaved((was) => ({ known: true, value: was.value })),
-      )
+    const read = () => void save((current) => current)
     read()
     const onVisible = () => {
       // Свернули — то же, что ушли с экрана: сделанное отсюда уходит.
@@ -66,10 +92,7 @@ export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUnd
       else read()
     }
     document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      alive = false
-      document.removeEventListener('visibilitychange', onVisible)
-    }
+    return () => document.removeEventListener('visibilitychange', onVisible)
   }, [db])
 
   useEffect(() => {
@@ -78,43 +101,60 @@ export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUnd
   }, [day])
 
   const ready = facts !== null && saved.known
-  const present = new Set(facts?.map(({ id }) => id))
-  const isDone = (id: string) => {
-    const each = done.get(id)
-    return each !== undefined && (each.action === null || !present.has(id)) ? each : undefined
-  }
-  const gone = [...done.values()].filter(({ fact }) => !present.has(fact.id)).map(({ fact }) => fact)
-  const now = chooseHeadline(ready ? [...facts, ...gone] : [], day, saved.value, {
-    lastEntry,
-    keep: new Set(done.keys()),
-  })
+  const { facts: all, stands } = standing(ready ? facts : [], ready ? done : new Map(), day)
+  const now = chooseHeadline(all, day, saved.value, { lastEntry, keep: new Set(stands.keys()) })
 
-  function save(value: unknown) {
-    setSaved({ known: true, value })
-    // Не записалось — после перезапуска выберется заново, и только.
-    void db.settings.set(KEY, value).catch(() => undefined)
-  }
-
-  const next = now.lead !== null && JSON.stringify(now.state) !== JSON.stringify(saved.value) ? now.state : null
+  // Факт после «Отменить» вернулся — отметка о деле больше не нужна.
+  const back = ready ? facts.filter(({ id }) => done.get(id)?.undone).map(({ id }) => id) : []
   useEffect(() => {
-    if (next !== null) save(next)
+    if (back.length > 0) unmark(...back)
   })
 
-  if (now.lead === null) return null
+  const next = now.lead !== null && !same(now.state, saved.value) ? now.state : null
+  useEffect(() => {
+    // Лежит не то, из чего выбирали, — сначала перечитать, потом выбрать заново.
+    if (next !== null) void save((current) => (same(current, saved.value) ? next : current))
+  })
 
-  function tap(run: () => Promise<void>) {
+  useEffect(() => {
+    const was = tapped.current
+    if (was === null || busy || stands.has(was.id) !== was.done) return
+    tapped.current = null
+    if (document.activeElement !== null && document.activeElement !== document.body) return
+    const place = [...(block.current?.querySelectorAll<HTMLElement>('[data-fact]') ?? [])]
+    place
+      .find((each) => each.dataset.fact === was.id)
+      ?.querySelector<HTMLElement>('button, a')
+      ?.focus({ preventScroll: true })
+  })
+
+  if (now.lead === null && now.rows.length === 0) return null
+
+  function tap(id: string, isDone: boolean, run: () => Promise<void>) {
     const at = performance.now()
-    if (at - lastTap.current < TAP_PAUSE_MS) return
-    lastTap.current = at
+    if (lastTap.current.id === id && at - lastTap.current.at < TAP_PAUSE_MS) return
+    lastTap.current = { id, at }
     setError('')
-    void once(run).catch((failure: unknown) => setError(notSaved(failure)))
+    void once(async () => {
+      tapped.current = { id, done: isDone }
+      try {
+        await run()
+      } catch (failure) {
+        // Не вышло — кнопка та же, на неё и вернуться.
+        tapped.current = { id, done: !isDone }
+        setError(notSaved(failure))
+      }
+    })
   }
 
-  const mark = (fact: F, action: FactAction | null) => setDone((all) => new Map(all).set(fact.id, { fact, action }))
-  const unmark = (id: string) => setDone((all) => new Map([...all].filter(([each]) => each !== id)))
+  const mark = (fact: F, action: FactAction | null, undone = false) =>
+    setDone((was) => new Map(was).set(fact.id, { fact, action, day, undone }))
+  function unmark(...ids: string[]) {
+    setDone((was) => new Map([...was].filter(([id]) => !ids.includes(id))))
+  }
 
   function act(fact: F, action: FactAction) {
-    tap(async () => {
+    tap(fact.id, true, async () => {
       // До записи, а не после: иначе строка на миг пропала бы и вернулась.
       mark(fact, action)
       try {
@@ -127,33 +167,37 @@ export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUnd
   }
 
   function later(fact: F) {
-    tap(async () => {
+    tap(fact.id, true, async () => {
       mark(fact, null)
-      save({ ...now.state, later: { ...now.state.later, [fact.id]: addDays(day, ASK_LATER_DAYS) } })
+      await save((current) => putOff(current, day, fact.id, true))
     })
   }
 
   function undo({ fact, action }: Done<F>) {
-    tap(async () => {
+    tap(fact.id, false, async () => {
       if (action === null) {
-        const { [fact.id]: _, ...rest } = now.state.later
-        save({ ...now.state, later: rest })
-      } else await onUndo?.(fact, action.id)
-      unmark(fact.id)
+        await save((current) => putOff(current, day, fact.id, false))
+        unmark(fact.id)
+        return
+      }
+      await onUndo?.(fact, action.id)
+      // Записи приложение перечитает чуть позже: снять отметку сейчас — и на
+      // этот миг факта нет нигде, а заголовок успел бы смениться до завтра.
+      mark(fact, action, true)
     })
   }
 
   /** Кнопки под фразой: дело, ответы на вопрос дня или «Отменить». */
   function foot(fact: F, primary: boolean) {
-    const finished = isDone(fact.id)
+    const finished = stands.get(fact.id)
     if (finished !== undefined) {
       // «Не сейчас» отменяет само ядро, дело — приложение.
       return (
         <div className="headline__acts">
           <span className="muted" role="status">
-            {finished.action === null ? 'Спрошу через неделю' : 'Готово'}
+            {finished.undone ? 'Отменено' : finished.action === null ? 'Спрошу через неделю' : 'Готово'}
           </span>
-          {(finished.action === null || (onUndo && !finished.action.final)) && (
+          {!finished.undone && (finished.action === null || (onUndo && !finished.action.final)) && (
             <button type="button" className="btn" disabled={busy} onClick={() => undo(finished)}>
               Отменить
             </button>
@@ -193,7 +237,7 @@ export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUnd
     const { id, num, unit, text, title, link } = fact
     const words = text ?? title
     return (
-      <li key={id} className={isDone(id) ? 'headline__row headline__row--done' : 'headline__row'}>
+      <li key={id} data-fact={id} className={stands.has(id) ? 'headline__row headline__row--done' : 'headline__row'}>
         {num && (
           <span className="headline__num">
             {num}
@@ -216,12 +260,16 @@ export function Headline<F extends Fact>({ facts, lastEntry = null, onAct, onUnd
 
   const { lead, rows, rest } = now
   return (
-    <section className="headline block" aria-label="Главное">
-      <h2 className={isDone(lead.id) ? 'headline__lead headline__lead--done' : 'headline__lead'}>
-        {lead.link ? <Link to={lead.link}>{lead.title}</Link> : lead.title}
-      </h2>
-      {lead.detail && <p className="headline__detail muted">{lead.detail}</p>}
-      {foot(lead, true)}
+    <section className="headline block" aria-label="Главное" ref={block}>
+      {lead && (
+        <div data-fact={lead.id}>
+          <h2 className={stands.has(lead.id) ? 'headline__lead headline__lead--done' : 'headline__lead'}>
+            {lead.link ? <Link to={lead.link}>{lead.title}</Link> : lead.title}
+          </h2>
+          {lead.detail && <p className="headline__detail muted">{lead.detail}</p>}
+          {foot(lead, true)}
+        </div>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}

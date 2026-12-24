@@ -603,7 +603,6 @@ a.chart__col:focus-visible .chart__label {
   letter-spacing: -0.02em;
   text-transform: none;
   text-wrap: balance;
-  overflow-wrap: break-word;
   color: var(--text);
 }
 
@@ -673,7 +672,16 @@ a.chart__col:focus-visible .chart__label {
 .headline__num,
 .headline__cell {
   min-width: 0;
-  overflow-wrap: break-word;
+}
+
+/* Слово шире места — чужое название или крупный шрифт — переносится в любом
+   месте блока. `anywhere`, а не `break-word`: только он ужимает и кнопку. */
+.headline {
+  overflow-wrap: anywhere;
+}
+
+.headline .btn {
+  max-width: 100%;
 }
 
 .headline__cell--wide {
@@ -686,7 +694,6 @@ a.chart__col:focus-visible .chart__label {
   padding: 10px 0;
   color: var(--text);
   text-decoration: none;
-  overflow-wrap: break-word;
 }
 
 .headline__cell .headline__acts {
