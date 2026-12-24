@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { IDBFactory } from 'fake-indexeddb'
+import { forceCloseDatabase, IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { shelf, shelfConfig, type Session, type Shelf } from '../testing/shelf.ts'
 import { createDb } from './db.ts'
@@ -767,6 +767,28 @@ describe('постоянное хранилище', () => {
   it('без API браузера отвечает «нет», а не падает', async () => {
     expect(await db.persist()).toBe(false)
     expect(await db.persisted()).toBeNull()
+  })
+})
+
+describe('соединение закрыл сам браузер', () => {
+  it('следующая запись открывает базу заново, прежнее на месте', async () => {
+    const opened: IDBDatabase[] = []
+    const factory = globalThis.indexedDB
+    const open = factory.open.bind(factory)
+    vi.spyOn(factory, 'open').mockImplementation((...args) => {
+      const request = open(...args)
+      request.addEventListener('success', () => opened.push(request.result))
+      return request
+    })
+    await db.put('shelves', item('i1'))
+
+    // Тип у подделки описан как класс, а нужна сама база.
+    forceCloseDatabase(opened[0] as never)
+    await pause()
+
+    await db.put('shelves', item('i2'))
+    expect((await db.getAll('shelves')).map(({ id }) => id)).toEqual(['i1', 'i2'])
+    expect(opened).toHaveLength(2)
   })
 })
 

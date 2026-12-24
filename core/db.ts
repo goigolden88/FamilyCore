@@ -517,10 +517,17 @@ export function createDb<R extends StoreMap>(
   /**
    * Другая вкладка запросила версию выше. Не отпустим соединение —
    * её обновление зависнет молча, и она останется на старой схеме.
+   *
+   * Закрыл сам браузер — сбой хранилища, стёртые данные сайта, — следующее
+   * обращение откроет базу заново. Иначе каждая запись отказывала бы до
+   * перезапуска приложения.
    */
   function yielding(database: IDBDatabase): IDBDatabase {
     database.onversionchange = () => {
       database.close()
+      connection = null
+    }
+    database.onclose = () => {
       connection = null
     }
     return database

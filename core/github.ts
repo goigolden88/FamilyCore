@@ -46,6 +46,16 @@ const EXPIRY_HEADER = 'github-authentication-token-expiration'
  */
 const FRESH: RequestInit = { cache: 'no-store' }
 
+/**
+ * Сколько ждать один запрос вместе с телом. Без предела зависшая сеть держит
+ * «Синхронизирую…» до перезапуска: второй проход ждёт первого. С запасом —
+ * большой файл по плохой связи обязан успеть, иначе он не уехал бы никогда.
+ *
+ * Оборвать безопасно на любом шаге: до сдвига ветки на сервере не меняется
+ * ничего, а потерянный ответ на сдвиг следующий проход распознаёт как своё.
+ */
+export const REQUEST_LIMIT_MS = 120_000
+
 /** Файл в дереве. Обычный блоб, ничего исполняемого. */
 const BLOB_MODE = '100644'
 
@@ -171,9 +181,12 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
 
   async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
     let response: Response
+    // Старый браузер предела не умеет — там всё как прежде.
+    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_LIMIT_MS) : null
     try {
       response = await fetch(`${base}${path}`, {
         ...init,
+        signal,
         headers: {
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
@@ -183,8 +196,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
         },
       })
     } catch {
-      // Сюда попадает только обрыв связи: HTTP-ошибка приходит обычным ответом.
-      throw new GitHubError('Нет связи с GitHub. Отправка отложена до сети')
+      throw lost(signal)
     }
 
     const expiry = response.headers.get(EXPIRY_HEADER)
@@ -193,7 +205,21 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
     if (!response.ok) throw await explain(response)
 
     if (response.status === 204) return undefined as T
-    return (await response.json()) as T
+    try {
+      return (await response.json()) as T
+    } catch (error) {
+      if (signal?.aborted) throw lost(signal)
+      throw error
+    }
+  }
+
+  /** Ответа нет вовсе — обрыв связи или вышел предел: HTTP-ошибка приходит обычным ответом. */
+  function lost(signal: AbortSignal | null): GitHubError {
+    return new GitHubError(
+      signal?.aborted
+        ? 'GitHub не отвечает: связь слишком медленная. Отправка отложена'
+        : 'Нет связи с GitHub. Отправка отложена до сети',
+    )
   }
 
   /** Ответ сервера → ошибка с текстом, по которому понятно, что делать. */
