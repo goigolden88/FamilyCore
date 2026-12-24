@@ -59,7 +59,12 @@ export function stillAhead(when: DateStr | MonthStr, day: DateStr): boolean {
  * по слову и с «…». Нечего назвать — пусто.
  */
 export function aheadName(text: string): string {
-  const line = text.split(/[\r\n]+/).map((each) => each.replace(/\s+/g, ' ').trim()).find((each) => each !== '') ?? ''
+  const line =
+    text
+      .split(/[\r\n\u2028\u2029]+/)
+      // Знаки без ширины `\s` не считает пробелами: план из них одних был бы невидимым.
+      .map((each) => each.replace(/[\u200B\u2060\uFEFF]/g, '').replace(/\s+/g, ' ').trim())
+      .find((each) => each !== '') ?? ''
   // По знакам, а не по единицам UTF-16: иначе эмодзи на границе разрежется пополам.
   const letters = Array.from(line)
   if (letters.length <= AHEAD_NAME) return line
@@ -67,12 +72,27 @@ export function aheadName(text: string): string {
   const space = letters[AHEAD_NAME - 1] === ' ' ? cut.length : cut.lastIndexOf(' ')
   // Слово длиннее половины предела режется посреди: иначе от названия мало что осталось бы.
   const kept = space > AHEAD_NAME / 2 ? cut.slice(0, space) : cut
-  return `${kept.replace(/[\s,;:.–—-]+$/u, '')}…`
+  const name = kept.replace(/[\s,;:.–—-]+$/u, '')
+  return name === '' ? '' : `${name}…`
 }
 
+/** Врачи на «-олог»: списком, иначе «технолог» и «психология» тоже стали бы приёмом. */
+const DOCTORS =
+  '(стомат|гинек|онк|карди|невр|дермат|ур|нефр|гемат|прокт|венер|нарк|иммун|эндокрин|пульмон|гастроэнтер|аллерг|псих|травмат|ревмат|вирус)олог(?!и)'
+
 /** Начала слов о здоровье. Сеть, а не гарантия: «Омепразол» она не узнает. */
-const HEALTH =
-  /(^|[^\p{L}])(врач|доктор|терапевт|стоматолог|психолог|психотерап|психиатр|больни[чц]|поликлиник|клиник|аптек|аптеч|лекарств|таблет|витамин|анализы|анализ (кров|моч)|привив|вакцин|укол|лечени|лечить|болезн|болен|здоровь|диагноз|симптом|медицин|(дмс|мрт|узи|экг)(?!\p{L}))/iu
+const HEALTH = new RegExp(
+  `(^|[^\\p{L}])(${[
+    DOCTORS,
+    'врач|доктор|ортодонт|ортопед|хирург|окулист|педиатр|офтальм|логопед|невропат|психиатр|психоанал|\\p{L}*терап',
+    '(лор|лора|лору|зуб|зуба|зубы|зубов|дмс|мрт|кт|узи|экг|вич)(?!\\p{L})',
+    'больни[чц]|поликлиник|клиник|стационар(?!н)|госпитал|роддом|аптек|аптечн|медицин|медосмотр|диспансер|обследовани',
+    'лекарств|таблет|витамин|антибиотик|инсулин|капельниц|привив|вакцин|укол|лечени|(вы|про)?лечить|операци[яюи](?!\\p{L})',
+    'анализ(ы|ов|ам|ами|ах)(?!\\p{L})|анализ (кров|моч)|сда(ть|ча) анализ|рентген|флюорогр|маммогр|гастроскоп|колоноскоп',
+    'болезн|болен|заболе|здоровь|диагноз|симптом|беременн',
+  ].join('|')})`,
+  'iu',
+)
 
 /**
  * Похоже ли на здоровье: такой план приложение не отдаёт. Звать там, где название
@@ -83,11 +103,17 @@ export function aboutHealth(text: string): boolean {
   return HEALTH.test(text)
 }
 
-/** Ближние первыми, месяц — после своих дней, в один срок — по ключу: порядок одинаков на любом устройстве. */
+/**
+ * Ближние первыми, месяц — после своих дней, в один срок — по ключу, при одном
+ * ключе — по названию и ссылке: порядок одинаков на любом устройстве.
+ */
 function compare(a: Ahead, b: Ahead): number {
   const [first, second] = [a, b].map(({ when }) => (isMonthStr(when) ? `${when}-99` : when)) as [string, string]
   if (first !== second) return first < second ? -1 : 1
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+  for (const field of ['key', 'name', 'link'] as const) {
+    if (a[field] !== b[field]) return a[field] < b[field] ? -1 : 1
+  }
+  return 0
 }
 
 function isObject(value: unknown): value is { [key: string]: unknown } {
@@ -122,10 +148,12 @@ function oncePerKey(items: readonly Ahead[]): Ahead[] {
  */
 export function aheadOf(plans: readonly Ahead[], day: DateStr): AheadList {
   const last = addMonths(monthOf(day), AHEAD_MONTHS)
-  const near = plans
+  // Типы это обещают, но срез не должен падать и от ошибки в расчёте планов.
+  const near = (Array.isArray(plans) ? (plans as readonly Ahead[]) : [])
     .filter(isAhead)
     .filter(({ when }) => stillAhead(when, day) && when.slice(0, 7) <= last)
     .map(({ key, name, when, link }): Ahead => ({ key, name: aheadName(name), when, link }))
+    .filter(({ name }) => name !== '')
     .sort(compare)
   const items = oncePerKey(near)
   return { items: items.slice(0, AHEAD_LIMIT), rest: Math.max(0, items.length - AHEAD_LIMIT) }
