@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { github, steps } from '../testing/github.ts'
 import { shelfConfig, shelfSummary } from '../testing/shelf.ts'
 import { today } from './dates.ts'
 import { createDb, family, nearby } from './db.ts'
@@ -44,6 +45,10 @@ describe('кто зовёт рядом — Я-58', () => {
   it('не открывали больше недели — молчит', () => {
     expect(calls({ pond: app('Pond', { computedOn: '2026-12-17' }) })).toHaveLength(1)
     expect(calls({ pond: app('Pond', { computedOn: '2026-12-16' }) })).toEqual([])
+  })
+
+  it('посчитано «завтра» — часы переводили: молчит, а не зовёт неделями', () => {
+    expect(calls({ pond: app('Pond', { computedOn: '2026-12-25' }) })).toEqual([])
   })
 
   it('не больше двух, и за три дня показываются все трое', () => {
@@ -100,7 +105,11 @@ describe('кладёт синхронизация — без сети и без 
     await db.close()
   })
 
-  const lying = async () => (await nearby.read()).polka as Nearby | undefined
+  const lying = async () => {
+    // Обмен записи в общую базу не ждёт — даём ей закончиться.
+    await steps(50)
+    return (await nearby.read()).polka as Nearby | undefined
+  }
 
   it('синхронизация не настроена', async () => {
     expect(await syncNow()).toBeNull()
@@ -136,5 +145,20 @@ describe('кладёт синхронизация — без сети и без 
     })
     expect(await syncNow()).toBeNull()
     expect(await lying().catch(() => 'не открылась')).toBe('не открылась')
+  })
+
+  it('общая база не отвечает — обмен её не ждёт', async () => {
+    const real = globalThis.indexedDB
+    const open = real.open.bind(real)
+    vi.spyOn(real, 'open').mockImplementation((name, version) =>
+      name === 'nearby' ? ({} as IDBOpenDBRequest) : open(name, version),
+    )
+    const server = github(() => 0)
+    vi.stubGlobal('fetch', server.fetch)
+    // Без сети и без токена срез считается отдельно — и тоже не держит.
+    expect(await syncNow()).toBeNull()
+    await saveConfig({ enabled: true, repo: 'me/data', token: 'github_pat_x' })
+    expect(await syncNow()).toMatchObject({ summaryError: null })
+    expect(server.text()).toContain('Секретное название')
   })
 })

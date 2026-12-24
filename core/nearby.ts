@@ -49,7 +49,10 @@ const PATH = /^\/([\w.-]+\/)*$/
 function callOf(value: unknown, today: DateStr): NearbyCall | null {
   const { name, path, computedOn, attention } = (value ?? {}) as Partial<Record<keyof Nearby, unknown>>
   if (typeof name !== 'string' || typeof path !== 'string' || !PATH.test(path)) return null
-  if (typeof computedOn !== 'string' || !isDateStr(computedOn) || daysBetween(computedOn, today) > NEARBY_DAYS) return null
+  if (typeof computedOn !== 'string' || !isDateStr(computedOn)) return null
+  // Из будущего — часы переводили: такое молчало бы о своей давности неделями.
+  const age = daysBetween(computedOn, today)
+  if (age < 0 || age > NEARBY_DAYS) return null
 
   // Первый — по порядку хозяина: что важнее, знает он.
   const item = (Array.isArray(attention) ? (attention as unknown[]) : []).find(
