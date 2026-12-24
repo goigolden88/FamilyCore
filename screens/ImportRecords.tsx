@@ -53,7 +53,9 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
   const { config } = useCore()
   const input = useRef<HTMLInputElement>(null)
   const [text, setText] = useState('')
-  useUnsaved(differs('', text))
+  /** Текст, в котором терять нечего: сводка оказалась пустой или от неё отказались. */
+  const [spent, setSpent] = useState('')
+  useUnsaved(differs('', text) && differs(spent, text))
   // Номер разбора — ключ сводки: тот же текст, разобранный заново, —
   // новая сводка по свежему слепку базы, а не прежняя.
   const [source, setSource] = useState<{ text: string; round: number } | null>(null)
@@ -61,6 +63,7 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
 
   function examine(value: string) {
     setNote('')
+    setSpent('')
     setSource((was) => ({ text: value, round: (was?.round ?? 0) + 1 }))
   }
 
@@ -118,7 +121,13 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
           text={source.text}
           planImport={planImport}
           onApplied={applied}
-          onCancel={() => setSource(null)}
+          onPlan={(plan) => {
+            if (planTotal(plan) === 0 && plan.issues.length === 0) setSpent(source.text)
+          }}
+          onCancel={() => {
+            setSpent(source.text)
+            setSource(null)
+          }}
         />
       )}
 
@@ -146,11 +155,14 @@ export function ImportSummary<R extends StoreMap>({
   planImport,
   onApplied,
   onCancel,
+  onPlan,
 }: {
   text: string
   planImport: PlanImport<R>
   onApplied: (plan: ImportPlan<R>) => Promise<void> | void
   onCancel: () => void
+  /** Разобрано, но ещё не записано: место, где сводка стоит, узнаёт, есть ли в ней что терять (Я-64). */
+  onPlan?: (plan: ImportPlan<R>) => void
 }) {
   const { config, db } = useCore()
   const [plan, setPlan] = useState<ImportPlan<R> | null>(null)
@@ -162,6 +174,8 @@ export function ImportSummary<R extends StoreMap>({
   // вправе передать её стрелкой прямо в разметке.
   const parse = useRef(planImport)
   parse.current = planImport
+  const told = useRef(onPlan)
+  told.current = onPlan
 
   useEffect(() => {
     let stale = false
@@ -173,7 +187,9 @@ export function ImportSummary<R extends StoreMap>({
         // Слепок базы приложения — той самой, чьи хранилища знает `planImport`.
         const data = (await db.exportAll()).data as StoreData<R>
         const next = parse.current(text, data, { newId: ulid, now: nowIso() })
-        if (!stale) setPlan(next)
+        if (stale) return
+        setPlan(next)
+        told.current?.(next)
       } catch (failure) {
         if (!stale) setError(describe(failure))
       }
