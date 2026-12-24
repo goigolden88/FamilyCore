@@ -91,8 +91,9 @@ export type BellSetup = {
     notice: (topic: string, now: Date) => Promise<MomentNotice | null>
   }
   /**
-   * Забрать свежее с других устройств — `sync.syncNow`. Зовётся в работнике
-   * перед показом и при пробуждении: день мог быть заполнен не здесь.
+   * Обмен в фоне (Я-56) — `sync.syncNow`. Зовётся в работнике перед показом
+   * и при каждом пробуждении, включён звонок или нет: день мог быть заполнен
+   * не здесь, а своё — ждать отправки.
    */
   refresh?: () => Promise<unknown>
 }
@@ -370,9 +371,12 @@ export function createBell(
   const channel = () => (typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(`${db.name}:changed`))
 
   /**
-   * Только в работнике. Экран мог быть открыт — о пришедших записях ему
-   * говорится сразу, у каждой: синхронизация бывает дольше, чем её ждёт показ,
-   * а не знающий о пришедшем экран правкой старой копии затёр бы новую.
+   * Только в работнике. Не вышло — нет сети, токена, база занята — молча
+   * дальше: показ от обмена не зависит.
+   *
+   * Экран мог быть открыт — о пришедших записях ему говорится сразу, у каждой:
+   * синхронизация бывает дольше, чем её ждёт показ, а не знающий о пришедшем
+   * экран правкой старой копии затёр бы новую.
    */
   async function refresh(): Promise<void> {
     if (!setup.refresh) return
@@ -393,11 +397,10 @@ export function createBell(
   /**
    * Браузер разбудил проверку: ждать ли звонка. Истина — напомнит он, в свой
    * час; ложь — звонок выключен, сервер плана не знает или прошлый звонок
-   * пропал, и напоминает прежний путь.
+   * пропал, и напоминает прежний путь. Свежее уже взято (`refresh`).
    */
   async function waits(now: Date): Promise<boolean> {
     if ((await status()) !== 'on') return false
-    await refresh()
     const [{ quiet }, plan, rung, before] = await Promise.all([
       readPrefs(),
       readPlan(),
@@ -570,6 +573,7 @@ export function createBell(
     test: async () => (await zvonok.test(TEST_SECONDS)) !== null,
     start,
     replan,
+    refresh,
     topics,
     waits,
     lateMoments,

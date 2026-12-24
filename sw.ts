@@ -85,7 +85,8 @@ export function startWorker(options: {
   }
 
   // Напоминание (Р-14, Р-24 «Делу Время»): браузер будит проверку сам,
-  // примерно раз в сутки. Имя проверки после выпуска не меняется.
+  // примерно раз в сутки. Имя проверки после выпуска не меняется. Там же —
+  // обмен в фоне, до показа (`remind`, Я-56).
   self.addEventListener('periodicsync', (event) => {
     if (event.tag !== REMINDER_TAG) return
     event.waitUntil(options.remind(self.registration))

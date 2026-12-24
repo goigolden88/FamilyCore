@@ -498,6 +498,48 @@ describe('свежее с другого устройства и открыты�
   })
 })
 
+describe('обмен в фоне при пробуждении браузера (Я-56)', () => {
+  it('звонок выключен — обмен всё равно идёт, и раньше показа: записанное не здесь не зовёт', async () => {
+    const made = app({
+      refresh: () => {
+        made.world.filled.add(DAY)
+        return Promise.resolve()
+      },
+    })
+    made.world.status = 'off'
+    expect(await made.reminders.remind(made.registration)).toBe('nothing')
+    expect(made.shown).toEqual([])
+  })
+
+  it('упал или завис — уведомление всё равно, и не позже восьми секунд', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(at(15))
+    for (const refresh of [
+      () => Promise.reject(new Error('нет сети')),
+      () => {
+        throw new Error('база занята')
+      },
+      () => new Promise<void>(() => {}),
+    ]) {
+      const { world, reminders, registration, shown } = app({ refresh })
+      world.status = 'off'
+      const woken = reminders.remind(registration)
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(shown.map(({ title }) => title)).toEqual(['День пуст'])
+      expect(await woken).toBe('shown')
+    }
+  })
+
+  it('один на пробуждение; «Проверить сейчас» его не ждёт', async () => {
+    let calls = 0
+    const { reminders, registration } = app({ refresh: () => Promise.resolve(void (calls += 1)) })
+    await reminders.remind(registration, { force: true })
+    expect(calls).toBe(0)
+    await reminders.remind(registration)
+    expect(calls).toBe(1)
+  })
+})
+
 describe('браузер разбудил — запасной путь', () => {
   it('звонок в порядке — молчит и ждёт своего часа', async () => {
     const { reminders, registration, shown, last } = app()

@@ -331,6 +331,9 @@ export function createReminders(settings: KeyValue, rules: ReminderRules, setup?
   ): Promise<RemindResult> {
     const force = options.force === true
     const now = options.now ?? new Date()
+    // Обмен в фоне — до расчёта: пробуждение раз в сутки, и другого случая
+    // отправить своё и забрать чужое у закрытого приложения нет (Я-56).
+    if (!force) await bell?.refresh()
     if (!force && bell && (await bell.waits(now).catch(() => false))) {
       await record({ at: now.toISOString(), result: 'nothing', bell: 'waits' })
       return 'nothing'
