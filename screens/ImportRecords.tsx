@@ -6,6 +6,8 @@ import { countsText, planTotal, type ImportContext, type ImportPlan, type Writes
 import type { StoreMap } from '../core/model.ts'
 import { useCore, type SharedDb } from '../ui/core.tsx'
 import { Fold } from '../ui/Fold.tsx'
+import { differs } from '../ui/leave.ts'
+import { useUnsaved } from '../ui/useUnsaved.ts'
 
 /** Сколько строк отчёта показывать. Остальные — числом. */
 const ISSUE_LINES = 20
@@ -51,6 +53,7 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
   const { config } = useCore()
   const input = useRef<HTMLInputElement>(null)
   const [text, setText] = useState('')
+  useUnsaved(differs('', text))
   // Номер разбора — ключ сводки: тот же текст, разобранный заново, —
   // новая сводка по свежему слепку базы, а не прежняя.
   const [source, setSource] = useState<{ text: string; round: number } | null>(null)

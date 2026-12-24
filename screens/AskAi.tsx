@@ -17,6 +17,8 @@ import { today, type Period } from '../core/dates.ts'
 import { useCore } from '../ui/core.tsx'
 import { canShareFiles, copyText, deliver } from '../ui/deliver.ts'
 import { Fold } from '../ui/Fold.tsx'
+import { differs } from '../ui/leave.ts'
+import { useUnsaved } from '../ui/useUnsaved.ts'
 
 /** Раздел данных на выбор — как чипы выгрузки markdown приложения. */
 export type AskSection = { id: string; label: string }
@@ -57,6 +59,9 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
   const { config } = useCore()
   const [chosen, setChosen] = useState(questions[0]?.id ?? OWN_QUESTION)
   const [own, setOwn] = useState('')
+  /** Свой вопрос, который уже унесли: терять в нём нечего. */
+  const [given, setGiven] = useState('')
+  useUnsaved(differs('', own) && differs(given, own))
   const [manual, setManual] = useState<AskManual>(UNTOUCHED)
   const [data, setData] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -108,6 +113,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
     if (text === null) return
     changed()
     if (await copyText(text)) {
+      setGiven(own)
       setNote('Скопировано — вставь в беседу с ИИ.')
     } else {
       setByHand(true)
@@ -121,6 +127,7 @@ export function AskAi({ questions, sections = [], markdown, unknown }: AskAiProp
     setBusy(true)
     try {
       const sent = await deliver(sharable ? 'share' : 'file', name, text, 'text/plain')
+      if (sent) setGiven(own)
       if (sent) setNote(sharable ? 'Файл отправлен.' : `Файл ${name} сохранён — приложи его в беседе с ИИ.`)
     } catch (failure) {
       setError(describe(failure))
