@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { forceCloseDatabase, IDBFactory } from 'fake-indexeddb'
+import { forceCloseDatabase, IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { github, steps } from '../testing/github.ts'
 import { shelf } from '../testing/shelf.ts'
@@ -162,5 +162,46 @@ describe('пустую на месте стёртой страница за св
     for (const database of opened.splice(0)) forceCloseDatabase(database as never)
     await steps(30)
     expect((await db.getAll('shelves')).map(({ id }) => id).sort()).toEqual(['a', 'b'])
+  })
+})
+
+describe('место кончилось, и метка не записалась', () => {
+  /** Прежняя база без метки; дальше место кончилось: запись отменяет транзакцию. */
+  async function full() {
+    const before = createDb(shelf)
+    await before.put('shelves', shelfOf('a'))
+    await before.meta.remove('baseId')
+    await before.close()
+
+    const { put } = IDBObjectStore.prototype
+    return vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+      const request = put.apply(this, args)
+      this.transaction.abort()
+      return request
+    })
+  }
+
+  it('записи читаются, копия данных выгружается; место нашлось — это по-прежнему та же база', async () => {
+    const quota = await full()
+    const db = createDb(shelf)
+    expect((await db.exportAll()).data.shelves.map(({ id }) => id)).toEqual(['a'])
+
+    quota.mockRestore()
+    // Метку тем временем поставила другая вкладка, а соединение закрылось.
+    await createDb(shelf).ready()
+    for (const database of opened.splice(0)) forceCloseDatabase(database as never)
+    await steps(30)
+    await db.put('shelves', shelfOf('b'))
+    expect((await db.getAll('shelves')).map(({ id }) => id).sort()).toEqual(['a', 'b'])
+  })
+
+  it('стёрли, чтобы освободить место, — пустую базу за свою не принимает и без метки', async () => {
+    const quota = await full()
+    const db = createDb(shelf)
+    await db.getAll('shelves')
+    quota.mockRestore()
+    await wipe()
+    await expect(db.getAll('shelves')).rejects.toThrow(WIPED)
+    await expect(db.getAll('shelves')).rejects.toThrow(WIPED)
   })
 })

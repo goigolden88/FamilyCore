@@ -489,11 +489,19 @@ export function createDb<R extends StoreMap>(
 
   /** Метка базы, которую эта страница уже открывала; null — ещё не открывала. */
   let known: string | null = null
+  /** Открывала, а метка не записалась: место кончилось. */
+  const UNMARKED = ''
+  /** Базу стёрли: такой метки нет ни у какой, и страница больше ничего не примет. */
+  const LOST = 'стёрта'
+
+  /** Закрытые соединения: закрыть могут раньше, чем открывший начал работать. */
+  const gone = new WeakSet<IDBDatabase>()
 
   function open(): Promise<IDBDatabase> {
     if (connection) return connection
 
-    connection = new Promise<IDBDatabase>((resolve, reject) => {
+    let created = false
+    const mine: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(name, config.schemaVersion)
 
       request.onupgradeneeded = (event) => {
@@ -502,6 +510,7 @@ export function createDb<R extends StoreMap>(
           reject(new Error('Обновление базы без транзакции'))
           return
         }
+        created = event.oldVersion === 0
         upgrade(request.result, tx, event.oldVersion)
         if (demo && event.oldVersion === 0) {
           try {
@@ -522,35 +531,58 @@ export function createDb<R extends StoreMap>(
       }
       request.onblocked = () =>
         reject(new Error('База занята другой вкладкой приложения. Закройте её и обновите страницу.'))
-    }).then(sameBase)
+    }).then((database) => sameBase(database, created))
+    connection = mine
 
-    // Провал не кешируем: следующий вызов должен попробовать заново.
-    connection.catch(() => {
-      connection = null
+    // Провал не кешируем: следующий вызов должен попробовать заново. Открытое
+    // тем временем другое соединение — не наше, его не трогаем.
+    mine.catch(() => {
+      if (connection === mine) connection = null
     })
 
-    return connection
+    return mine
   }
 
   /**
    * Та ли это база, что была. Стёртую открытие заводит заново пустой — здесь
    * или в другой вкладке, — и проход отправил бы пустоту на сервер поверх
    * настоящих файлов. Метку ставит первый, кто открыл базу без неё.
+   *
+   * Не записалась — кончилось место — работаем без неё: прочитать и выгрузить
+   * копию данных человек обязан мочь. Тогда чужой считается только база,
+   * заведённая этим же открытием.
+   *
+   * Соединение могли закрыть раньше, чем оно пригодилось: страница и работник
+   * новой версии стартуют разом. Тогда открываем заново.
    */
-  async function sameBase(database: IDBDatabase): Promise<IDBDatabase> {
+  async function sameBase(database: IDBDatabase, created: boolean): Promise<IDBDatabase> {
+    if (gone.has(database)) return open()
+    let id: string | undefined
+    try {
+      id = await markOf(database)
+    } catch (error) {
+      if (gone.has(database)) return open()
+      if (known !== null && known !== UNMARKED) throw error
+    }
+
+    if (known !== null && (created || (known !== UNMARKED && known !== id))) {
+      known = LOST
+      database.close()
+      throw wiped()
+    }
+    known = id ?? UNMARKED
+    return gone.has(database) ? open() : database
+  }
+
+  /** Метка базы; нет — ставит. */
+  async function markOf(database: IDBDatabase): Promise<string> {
     const tx = database.transaction('meta', 'readwrite')
     const store = tx.objectStore('meta')
     const row = await req<{ value: string } | undefined>(store.get(BASE_ID))
     const id = row?.value ?? ulid()
     if (!row) store.put({ key: BASE_ID, value: id })
     await finished(tx)
-
-    if (known !== null && known !== id) {
-      database.close()
-      throw wiped()
-    }
-    known = id
-    return database
+    return id
   }
 
   /**
@@ -563,9 +595,11 @@ export function createDb<R extends StoreMap>(
   function yielding(database: IDBDatabase): IDBDatabase {
     database.onversionchange = () => {
       database.close()
+      gone.add(database)
       connection = null
     }
     database.onclose = () => {
+      gone.add(database)
       connection = null
     }
     return database

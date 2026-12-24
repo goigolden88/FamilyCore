@@ -134,4 +134,44 @@ describe('GitHub не ответил за отведённое время', () =
     await vi.waitFor(() => expect(page.sync.getStatus().state).toBe('idle'))
     expect(server.text()).toContain('По плохой связи')
   })
+
+  it('снова не вышло — пауза вдвое дольше, до получаса; удача возвращает минуту', async () => {
+    const server = github(() => 0)
+    const { page } = await device()
+    await page.db.put('shelves', shelfOf('k', 'По плохой связи'))
+
+    let tries = 0
+    const slow = () => {
+      vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort())
+      vi.stubGlobal('fetch', () => {
+        tries += 1
+        return Promise.reject(new DOMException('вышел', 'TimeoutError'))
+      })
+    }
+    /** Сколько минут до следующей попытки. */
+    const pause = async () => {
+      const before = tries
+      for (let minutes = 1; minutes <= 60; minutes += 1) {
+        await vi.advanceTimersByTimeAsync(60_000)
+        await steps(100)
+        if (tries > before) return minutes
+      }
+      return null
+    }
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    slow()
+    await page.sync.syncNow()
+    const pauses = []
+    for (let i = 0; i < 7; i += 1) pauses.push(await pause())
+    expect(pauses).toEqual([1, 2, 4, 8, 16, 30, 30])
+
+    vi.restoreAllMocks()
+    vi.stubGlobal('fetch', server.fetch)
+    await page.sync.syncNow()
+    expect(page.sync.getStatus().state).toBe('idle')
+    slow()
+    await page.sync.syncNow()
+    expect(await pause()).toBe(1)
+  })
 })
