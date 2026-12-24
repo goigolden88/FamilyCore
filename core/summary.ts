@@ -17,6 +17,8 @@
  * не положит кривой срез, метаприложение не покажет чужой кривой.
  */
 
+import { aheadOf, readAhead } from './ahead.ts'
+import type { Ahead, AheadList } from './ahead.ts'
 import { addDays, addMonths, isDateStr, monthOf, monthPeriod, toDateStr, weekPeriod, weekStart } from './dates.ts'
 import type { DateStr, Period } from './dates.ts'
 import { SUMMARY_PATH, sortKeys } from './layout.ts'
@@ -144,14 +146,22 @@ export type SummaryBody = {
    * не отдаёт. Прежний читатель его пропускает, потому `format` прежний.
    */
   lists?: NameList[]
+  /**
+   * Необязательный раздел верхнего уровня (Я-63): планы вперёд для «Линии»,
+   * по одному разу на план. Порядок, пределы и длину названия ставит ядро;
+   * нет поля — приложение планов не отдаёт, пустой список — планов нет.
+   */
+  ahead?: Ahead[]
 }
 
-export type Summary = SummaryBody & {
+export type Summary = Omit<SummaryBody, 'ahead'> & {
   format: typeof SUMMARY_FORMAT
   /** Посчитано: день расчёта. День, а не время, — иначе коммит на каждый проход (Я-16). */
   computedOn: DateStr
   /** По записям по: день самой поздней правки записи, удаление тоже правка. */
   lastEdit: DateStr | null
+  /** Планы вперёд (Я-63) — уже в порядке и в пределах. */
+  ahead?: AheadList
 }
 
 // ─── Отрезки и свежесть ────────────────────────────────────────────────────
@@ -200,6 +210,7 @@ export function buildSummary(
     attention: body.attention,
     // Нет раздела — нет и ключа: срез без списков остаётся побайтно прежним.
     ...(body.lists === undefined ? {} : { lists: body.lists }),
+    ...(body.ahead === undefined ? {} : { ahead: aheadOf(body.ahead, day) }),
   }
 }
 
@@ -355,8 +366,20 @@ function checkLists(lists: unknown, problems: string[]): void {
 }
 
 /**
- * Проверка формы среза. Возвращает его же с типом `Summary` или бросает
- * одну ошибку со всеми найденными расхождениями.
+ * Срез без кривых планов (Я-63): план — украшение оси, и из-за него не должны
+ * пропадать итоги и «требует внимания». Раздела нет — срез возвращается как есть.
+ */
+function withAhead(value: Loose): Loose {
+  if (value.ahead === undefined) return value
+  const { ahead, ...rest } = value
+  const read = readAhead(ahead)
+  return read === null ? rest : { ...rest, ahead: read }
+}
+
+/**
+ * Проверка формы среза. Возвращает его с типом `Summary` или бросает
+ * одну ошибку со всеми найденными расхождениями. Кривые планы вперёд — не
+ * ошибка: они выбрасываются (Я-63).
  *
  * Отрезки сверяются с днём расчёта самого среза, а не с сегодняшним: срез,
  * прочитанный через неделю, по-прежнему годен — он просто не свежий.
@@ -384,7 +407,7 @@ export function checkSummary(value: unknown): Summary {
   if (value.lists !== undefined) checkLists(value.lists, problems)
 
   if (problems.length > 0) throw new Error(`Срез итогов не сходится с формой: ${problems.join('; ')}`)
-  return value as Summary
+  return withAhead(value) as Summary
 }
 
 /** Срез из текста файла — для читателя. Не JSON или не та форма — ошибка. */

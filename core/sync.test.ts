@@ -692,6 +692,30 @@ describe('срез итогов — Я-16', () => {
     expect(repo.messages().at(-1)).toBe(`Полка: ${SUMMARY_PATH}`)
   })
 
+  it('планы вперёд новых коммитов не заводят: они меняются с записями или с новым днём (Я-63)', async () => {
+    const withPlans = shelfConfig({
+      summary: (data, day) => ({
+        ...shelfSummary(data, day),
+        ahead: data.books.map(({ id, title }) => ({ key: id, name: title, when: '2026-10-12', link: '/books' })),
+      }),
+    })
+    const plansSync = createSync(withPlans, createDb(withPlans))
+    const book = (title: string) => ({ id: 'b1', updatedAt: '2026-09-24T11:00:00.000Z', title, addedOn: null })
+    const repo = fakeRepo(repoWith({}))
+    await plansSync.runSync(repo.api, fakeDb({ ...seed, books: [book('Книга')] }).ports, { day: DAY })
+    expect(parseSummary(repo.files()[SUMMARY_PATH] ?? '').ahead?.items.map((each) => each.name)).toEqual(['Книга'])
+
+    // План переименован: правка записи уходит и без среза — срез едет тем же коммитом.
+    const before = repo.messages().length
+    const edited = { ...seed, books: [{ ...book('Другая книга'), updatedAt: '2026-09-24T12:00:00.000Z' }] }
+    await plansSync.runSync(repo.api, fakeDb(edited).ports, { day: DAY })
+    expect(repo.messages()).toHaveLength(before + 1)
+    expect(parseSummary(repo.files()[SUMMARY_PATH] ?? '').ahead?.items.map((each) => each.name)).toEqual(['Другая книга'])
+
+    // Второе устройство с теми же записями — ни одного.
+    expect((await plansSync.runSync(repo.api, fakeDb(edited).ports, { day: DAY })).pushed).toBe(0)
+  })
+
   it('срез на сервере приложение не скачивает и не вливает', () => {
     const plan = summarySync.planDownload({ [SUMMARY_PATH]: 'x', 'shelves.json': 'a' }, {})
     expect(plan.download).toEqual(['shelves.json'])

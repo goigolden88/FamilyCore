@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { shelfSummary } from '../testing/shelf.ts'
 import type { Book, Session } from '../testing/shelf.ts'
+import type { Ahead } from './ahead.ts'
+import { sortKeys } from './layout.ts'
 import {
   SUMMARY_PATH,
   buildSummary,
@@ -247,5 +249,46 @@ describe('списки названий — Я-43', () => {
 
   it('неизвестный раздел верхнего уровня пропускается — на этом держится format 1 (Я-43, «Цена», п. 3)', () => {
     expect(() => checkSummary(broken((s) => Object.assign(s, { future: [{ anything: true }] })))).not.toThrow()
+  })
+})
+
+describe('планы вперёд — Я-63', () => {
+  const oil = { key: 'oil', name: 'Замена масла', when: '2026-10-12', link: '/plans' }
+
+  function withPlans(ahead: Ahead[]): Summary {
+    return checkSummary(buildSummary({ ...shelfSummary(data, DAY), ahead }, data, DAY))
+  }
+
+  it('ядро ставит порядок и пределы; срез доходит до читателя тем же', () => {
+    const summary = withPlans([{ ...oil, key: 'far', when: '2028-01' }, { ...oil, key: 'tyres', when: '2026-11' }, oil])
+    expect(summary.format).toBe(1)
+    expect(summary.ahead).toEqual({ items: [oil, { ...oil, key: 'tyres', when: '2026-11' }], rest: 0 })
+    expect(parseSummary(summaryFile(summary).content)).toEqual(summary)
+  })
+
+  it('порядок записей в базе на файл не влияет', () => {
+    const plans = [oil, { ...oil, key: 'b' }, { ...oil, key: 'a' }]
+    expect(summaryFile(withPlans([...plans].reverse())).content).toBe(summaryFile(withPlans(plans)).content)
+  })
+
+  it('поля нет — нет и ключа: срез без него побайтно прежний', () => {
+    const { format, computedOn, lastEdit, periods, attention } = good()
+    const before = `${JSON.stringify(sortKeys({ format, computedOn, lastEdit, periods, attention }), null, 2)}\n`
+    expect(summaryFile(checkSummary(good())).content).toBe(before)
+  })
+
+  it('планов нет — пустой раздел: «нет» и «не отдаёт» различимы', () => {
+    expect(withPlans([]).ahead).toEqual({ items: [], rest: 0 })
+    expect('ahead' in checkSummary(good())).toBe(false)
+  })
+
+  it('кривой план или раздел не роняет срез: итоги и «требует внимания» на месте', () => {
+    const one = checkSummary(broken((s) => Object.assign(s, { ahead: { items: [oil, { ...oil, key: 'x', when: 'весной' }], rest: 0 } })))
+    expect(one.ahead?.items).toEqual([oil])
+    expect(one.periods).toEqual(good().periods)
+
+    const whole = checkSummary(broken((s) => Object.assign(s, { ahead: 'сломано' })))
+    expect(whole).toEqual(good())
+    expect('ahead' in whole).toBe(false)
   })
 })
