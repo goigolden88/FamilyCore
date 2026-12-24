@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { createLeave, differs } from './leave.ts'
+import { bareAddress, createLeave, differs } from './leave.ts'
 
-type Entry = { at: number | null; url: string; guard?: boolean }
+type Entry = { at: number | null; url: string; guard?: boolean; under?: string | null }
 
 /**
  * Браузер понарошку: история, шаги по ней — не сразу, а в `flush`, как настоящие.
@@ -21,12 +21,20 @@ function browser({ entries = ['/'], behind = false }: { entries?: string[]; behi
     list = [...list.slice(0, index + 1), entry]
     index += 1
   }
-  const leave = createLeave({
+  const kept = new Map<number, { from: string; to: string }>()
+  const held: (() => void)[] = []
+  const make = () => createLeave({
     at: () => now().at,
     number: (at) => void (now().at = at),
     guarded: () => now().guard === true,
-    guard: (at) => add({ at, url: now().url, guard: true }),
-    keep: () => void (now().guard = true),
+    under: () => now().under ?? null,
+    guard: (at) => add({ at, url: now().url, guard: true, under: now().url }),
+    keep: (under) => void Object.assign(now(), { guard: true, under }),
+    kept: {
+      get: (at) => kept.get(at),
+      set: (at, address) => void kept.set(at, address),
+      delete: (at) => void kept.delete(at),
+    },
     url: () => now().url,
     readdress: (url) => void (now().url = url),
     go: (delta) => void steps.push(delta),
@@ -34,6 +42,16 @@ function browser({ entries = ['/'], behind = false }: { entries?: string[]; behi
     reload: () => void (reloads += 1),
     later: (run, ms) => void timers.push({ run, ms }),
     changed: () => {},
+  })
+  let leave = make()
+  /** Как `leave`, но формы запоминаются: перезагрузка их закрывает. */
+  const watched = () => ({
+    ...leave,
+    hold() {
+      const release = leave.hold()
+      held.push(release)
+      return release
+    },
   })
 
   /** Один шаг истории. Некуда — ничего, как в установленном приложении; есть куда — страница закрылась. */
@@ -60,8 +78,18 @@ function browser({ entries = ['/'], behind = false }: { entries?: string[]; behi
     throw new Error('не успокоилось')
   }
   const page = {
-    leave,
+    leave: watched(),
     flush,
+    /** Страницу перезагрузили: формы пусты, история и память вкладки — те же. */
+    reopen() {
+      for (const release of held.splice(0)) release()
+      timers = []
+      screen = now().url
+      leave = make()
+      page.leave = watched()
+      leave.start()
+      flush()
+    },
     /** Таймеры без шагов: они заказаны, но ещё в пути. */
     tick() {
       const due = timers.filter((each) => each.ms === 0)
@@ -330,6 +358,101 @@ describe('переход внутри приложения', () => {
   })
 })
 
+describe('поделились: адрес с текстом', () => {
+  const SHARED = '/#/inbox?shared=текст'
+
+  it('первый экран, «уйти»: перезагрузка открывает адрес уже без текста', () => {
+    const page = browser({ entries: [SHARED] })
+    page.leave.hold()
+    page.flush()
+    page.back()
+    page.leave.leave()
+    page.flush()
+    expect([page.reloads, page.url]).toEqual([1, '/#/inbox'])
+    // Приложение открылось заново прямо на стороже: под ним тоже не должно остаться текста.
+    page.reopen()
+    expect([page.guarded, page.url, page.length]).toEqual([false, '/#/inbox', 1])
+  })
+
+  it('записал, вторая форма ещё набрана, ушёл вкладкой — «Назад» текст не приносит', () => {
+    const page = browser({ entries: [SHARED] })
+    const first = page.leave.hold()
+    const second = page.leave.hold()
+    page.flush()
+    page.replace('/#/inbox')
+    first()
+    page.flush()
+    page.push('/#/list')
+    page.leave.leave()
+    second()
+    page.flush(LONG)
+    expect(page.screen).toBe('/#/list')
+    page.back()
+    expect([page.screen, page.url]).toEqual(['/#/inbox', '/#/inbox'])
+  })
+
+  it('то же через «записано, ухожу» — и если страницу перезагрузили', () => {
+    const page = browser({ entries: [SHARED] })
+    const form = page.leave.hold()
+    page.flush()
+    page.replace('/#/inbox')
+    page.leave.leaveQuietly(() => page.push('/#/list'))
+    form()
+    page.flush(LONG)
+    page.reopen()
+    page.back()
+    expect([page.screen, page.url]).toEqual(['/#/inbox', '/#/inbox'])
+  })
+
+  it('записал, вторая форма набрана, ушёл «Назад» — «вперёд» текст не приносит', () => {
+    const page = browser({ entries: ['/#/', SHARED] })
+    const first = page.leave.hold()
+    const second = page.leave.hold()
+    page.flush()
+    page.replace('/#/inbox')
+    first()
+    page.back()
+    page.leave.leave()
+    second()
+    page.flush(LONG)
+    expect(page.screen).toBe('/#/')
+    page.back(1)
+    expect([page.screen, page.url]).toEqual(['/#/inbox', '/#/inbox'])
+  })
+
+  it('«Назад» раньше, чем сторожа сняли, — «вперёд» текст не приносит', () => {
+    const page = browser({ entries: ['/#/', SHARED] })
+    const form = page.leave.hold()
+    page.flush()
+    page.replace('/#/inbox')
+    form()
+    page.back()
+    page.back(1)
+    expect([page.screen, page.url]).toEqual(['/#/inbox', '/#/inbox'])
+  })
+
+  it('на том же номере уже другой экран — его адрес не трогаем', () => {
+    const page = browser({ entries: ['/#/', SHARED] })
+    const form = page.leave.hold()
+    page.flush()
+    page.replace('/#/inbox')
+    page.leave.leaveQuietly(() => page.push('/#/list'))
+    form()
+    page.flush(LONG)
+    page.back(-2)
+    page.push('/#/other')
+    page.push('/#/more')
+    page.back()
+    expect([page.screen, page.url]).toEqual(['/#/other', '/#/other'])
+  })
+
+  it('bareAddress убирает только то, что после «?» внутри маршрута', () => {
+    expect(bareAddress('https://x.io/App/?v=1#/inbox?shared=a')).toBe('https://x.io/App/?v=1#/inbox')
+    expect(bareAddress('https://x.io/App/?v=1#/inbox')).toBe('https://x.io/App/?v=1#/inbox')
+    expect(bareAddress('https://x.io/App/')).toBe('https://x.io/App/')
+  })
+})
+
 describe('после перезагрузки на стороже', () => {
   it('сторож снимается сам', () => {
     const page = browser({ entries: ['/', '/form'] })
@@ -344,6 +467,13 @@ describe('после перезагрузки на стороже', () => {
 })
 
 describe('differs', () => {
+  it('нет поля, снятая галочка и пустой список — одно и то же', () => {
+    expect(differs({}, { archived: false, symptoms: [] })).toBe(false)
+    expect(differs(undefined, { name: '', list: [] })).toBe(false)
+    expect(differs(['а'], ['а', ''])).toBe(false)
+    expect(differs({}, { n: 0 })).toBe(true)
+    expect(differs({}, { symptoms: ['кашель'] })).toBe(true)
+  })
   it('пробелы и «пусто» любого вида — не правка', () => {
     expect(differs('RUB', 'RUB ')).toBe(false)
     expect(differs({ name: 'Чай', note: null }, { name: ' Чай', note: '' })).toBe(false)

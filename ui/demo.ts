@@ -8,6 +8,7 @@
 
 import { deleteBase } from '../core/db.ts'
 import { demoDbName, pageStorage, setDemoFlag, type FlagStorage } from '../core/demo.ts'
+import { leaveQuietly } from './leave.ts'
 
 /**
  * Ключ в `settings` настоящей базы: предложение демо уже показано и на него
@@ -21,8 +22,9 @@ export type DemoDeps = {
   reload?: () => void
 }
 
+/** Вопрос уже задан и отвечен: второй, от браузера (Я-64), застал бы демо снятым наполовину. */
 function reloadPage(): void {
-  window.location.reload()
+  leaveQuietly(() => window.location.reload())
 }
 
 /**

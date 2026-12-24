@@ -5,6 +5,7 @@ import { useFirstRun } from '../screens/useFirstRun.ts'
 import { useCore } from './core.tsx'
 import { DEMO_OFFERED, ENTER_CONFIRM, LEAVE_CONFIRM, enterDemo, leaveDemo } from './demo.ts'
 import { Fold } from './Fold.tsx'
+import { askToLeave } from './leave.ts'
 
 /**
  * Экраны демо (Я-44, Я-45): полоса «Демо» на каждом экране, предложение на
@@ -130,8 +131,11 @@ export function DemoSettings() {
       leaveDemo(config.dbName).catch((reason: unknown) => setError(errorText(reason)))
     } else {
       // Вход — тоже с вопросом (Я-46): случайное нажатие не уводит в демо молча.
-      if (!window.confirm(ENTER_CONFIRM)) return
-      enterDemo(config.dbName).catch((reason: unknown) => setError(errorText(reason)))
+      // Набранное рядом, в тех же «Настройках», — раньше: перезагрузка его сотрёт (Я-64).
+      askToLeave(() => {
+        if (!window.confirm(ENTER_CONFIRM)) return
+        enterDemo(config.dbName).catch((reason: unknown) => setError(errorText(reason)))
+      })
     }
   }
 

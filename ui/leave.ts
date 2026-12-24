@@ -38,10 +38,22 @@ export type LeaveDeps = {
   number(at: number): void
   /** Текущая запись — сторож. */
   guarded(): boolean
-  /** Положить сторожа с этим номером поверх текущей записи. */
+  /** Положить сторожа с этим номером поверх текущей записи; он помнит адрес под собой. */
   guard(at: number): void
+  /** Адрес записи под сторожем, каким он был; не сторож — `null`. */
+  under(): string | null
   /** Текущую запись маршруты переписали: вернуть ей отметку сторожа. */
-  keep(): void
+  keep(under: string | null): void
+  /**
+   * Адреса записей, которые пора поправить, когда на них вернутся: приложение
+   * почистило адрес на стороже (`?shared=`), а под ним остался прежний.
+   * Переживает перезагрузку: обновление приходит, пока приложение свёрнуто.
+   */
+  kept: {
+    get(at: number): { from: string; to: string } | undefined
+    set(at: number, address: { from: string; to: string }): void
+    delete(at: number): void
+  }
   /** Адрес сейчас и замена его в текущей записи. */
   url(): string
   readdress(url: string): void
@@ -62,8 +74,6 @@ export function createLeave(deps: LeaveDeps) {
   let here = 0
   /** Экран стоит на стороже. */
   let onGuard = false
-  /** Адрес сторожа: приложение могло сменить его, и под сторожем остался прежний. */
-  let address: string | null = null
   /** Куда идёт наш собственный шаг: его `popstate` — не «Назад» человека. */
   let expected: number | null = null
   /** Уходят с согласия: формы не в счёт. */
@@ -86,6 +96,25 @@ export function createLeave(deps: LeaveDeps) {
     }, STEP_MS)
   }
 
+  /** На стороже сменили адрес: записи под ним достанется он же, когда на неё вернутся. */
+  function note(): void {
+    const from = deps.under()
+    const at = deps.at()
+    if (from === null || at === null) return
+    const to = deps.url()
+    if (from === to) deps.kept.delete(at - 1)
+    else deps.kept.set(at - 1, { from, to })
+  }
+
+  /** Пришли на запись: поправить адрес, если за ней его почистили. */
+  function amend(at: number): void {
+    const stale = deps.kept.get(at)
+    if (!stale) return
+    deps.kept.delete(at)
+    // Номер мог достаться другому экрану — тогда и адрес у него другой.
+    if (deps.url() === stale.from) deps.readdress(stale.to)
+  }
+
   /** Привести сторожа к делу: есть несохранённое — стоит, нет — снят. */
   function settle(): void {
     if (!started || leaving || expected !== null) return
@@ -93,7 +122,6 @@ export function createLeave(deps: LeaveDeps) {
       // Пока спрашивали, форма записалась: терять нечего, идём куда шли.
       if (asked) return leave()
       if (!deps.guarded()) return
-      address = deps.url()
       onGuard = false
       here -= 1
       step(here, -1)
@@ -144,8 +172,14 @@ export function createLeave(deps: LeaveDeps) {
   /** Повторить «Назад», от которого вернулись. Со сторожа до прежнего экрана — на шаг дальше. */
   function repeat(delta: number): void {
     const own = onGuard && delta === -1
-    if (own && here === 1 && !deps.behind()) deps.reload()
-    else deps.go(own ? -2 : delta)
+    if (own && here === 1 && !deps.behind()) {
+      // Иначе перезагрузка открыла бы тот же текст из `?shared=`, и вопрос пошёл бы по кругу.
+      deps.readdress(bareAddress(deps.url()))
+      note()
+      deps.reload()
+      return
+    }
+    deps.go(own ? -2 : delta)
   }
 
   return {
@@ -204,9 +238,7 @@ export function createLeave(deps: LeaveDeps) {
       const ours = at === expected
       if (ours) expected = null
       if (at === here) {
-        // Сняли сторожа: приложение могло почистить на нём адрес (`?shared=`) — под ним прежний.
-        if (!onGuard && address !== null && address !== deps.url()) deps.readdress(address)
-        address = null
+        amend(at)
         soon()
         return true
       }
@@ -228,6 +260,7 @@ export function createLeave(deps: LeaveDeps) {
       }
       here = at
       onGuard = deps.guarded()
+      amend(at)
       if (toOwn) {
         // Форма уже записалась, а сторожа снять не успели: «Назад» был с экрана, а не с него.
         deps.go(-1)
@@ -245,7 +278,6 @@ export function createLeave(deps: LeaveDeps) {
         else push()
         here = deps.at() ?? here + 1
         onGuard = false
-        address = null
         if (leaving) pass(LEFT_MS)
         soon()
       }
@@ -256,8 +288,11 @@ export function createLeave(deps: LeaveDeps) {
     /** Приложение переписывает адрес текущей записи: набранного это не трогает. */
     replace(replace: () => void): void {
       const guarded = deps.guarded()
+      const under = deps.under()
       replace()
-      if (guarded) deps.keep()
+      if (!guarded) return
+      deps.keep(under)
+      note()
     },
   }
 }
@@ -266,7 +301,8 @@ export function createLeave(deps: LeaveDeps) {
 
 const GUARD = 'leaveGuard'
 
-type HistoryState = { idx?: number; [GUARD]?: boolean } | null
+/** Сторож помнит адрес под собой; вместо `true` — чтобы пережить перезагрузку. */
+type HistoryState = { idx?: number; [GUARD]?: string } | null
 
 const state = () => window.history.state as HistoryState
 
@@ -278,13 +314,15 @@ let scroll: { x: number; y: number } | null = null
 const leave = createLeave({
   at: () => state()?.idx ?? null,
   number: (at) => window.history.replaceState({ ...state(), idx: at }, ''),
-  guarded: () => state()?.[GUARD] === true,
+  guarded: () => state()?.[GUARD] !== undefined,
+  under: () => state()?.[GUARD] ?? null,
   guard(at) {
     // Обеим записям: иначе, снимая сторожа, браузер вернул бы прокрутку туда, где форму начали.
     window.history.scrollRestoration = 'manual'
-    window.history.pushState({ ...state(), idx: at, [GUARD]: true }, '')
+    window.history.pushState({ ...state(), idx: at, [GUARD]: window.location.href }, '')
   },
-  keep: () => window.history.replaceState({ ...state(), [GUARD]: true }, ''),
+  keep: (under) => window.history.replaceState({ ...state(), [GUARD]: under ?? window.location.href }, ''),
+  kept: tabMemory('leaveUnder'),
   url: () => window.location.href,
   readdress: (url) => window.history.replaceState(state(), '', url),
   go: (delta) => window.history.go(delta),
@@ -305,6 +343,40 @@ function beforeUnload(event: BeforeUnloadEvent): void {
   event.preventDefault()
   // Старым браузерам мало `preventDefault`.
   event.returnValue = ''
+}
+
+/**
+ * Память вкладки по номеру записи истории. `sessionStorage` живёт ровно столько,
+ * сколько сама история; недоступен — помним до перезагрузки.
+ */
+function tabMemory(key: string): LeaveDeps['kept'] {
+  let known: Record<string, { from: string; to: string }> | null = null
+  function read() {
+    if (known) return known
+    try {
+      known = JSON.parse(window.sessionStorage.getItem(key) ?? '{}') as NonNullable<typeof known>
+    } catch {
+      known = {}
+    }
+    return known
+  }
+  function write(next: NonNullable<typeof known>): void {
+    known = next
+    try {
+      if (Object.keys(next).length === 0) window.sessionStorage.removeItem(key)
+      else window.sessionStorage.setItem(key, JSON.stringify(next))
+    } catch {
+      // Браузер не даёт хранить — останется в памяти страницы.
+    }
+  }
+  return {
+    get: (at) => read()[at],
+    set: (at, address) => write({ ...read(), [at]: address }),
+    delete(at) {
+      const { [at]: gone, ...rest } = read()
+      if (gone) write(rest)
+    },
+  }
 }
 
 let watching = false
@@ -388,23 +460,33 @@ export const askToLeave = leave.askToLeave
  */
 export const leaveQuietly = leave.leaveQuietly
 
+/** Адрес без `?…` внутри маршрута: экран тот же, а поделённого текста и открытой карточки в нём нет. */
+export function bareAddress(url: string): string {
+  return url.replace(/(#[^?]*)\?.*$/, '$1')
+}
+
 /**
  * Разошлось ли набранное с сохранённым — то, что форма отдаёт `useUnsaved`.
- * Пробелы по краям и «пусто» любого вида (`''`, `null`, нет поля) — не правка:
- * записи их не различают, и вопрос о них был бы ложным.
+ * Пробелы по краям и пустое — не правка: `''`, `null`, снятая галочка, пустой
+ * список и отсутствие поля записи не различают, и вопрос о них был бы ложным.
+ * Ноль — не пустое. Порядок в списке и `45` против `'45'` — различие: приводит
+ * к одному виду сама форма.
  */
 export function differs(saved: unknown, draft: unknown): boolean {
   const a = plain(saved)
   const b = plain(draft)
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return !Object.is(a, b)
-  if (Array.isArray(a) !== Array.isArray(b)) return true
-  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length) return true
-  const left = a as Record<string, unknown>
-  const right = b as Record<string, unknown>
+  if (!isObject(a) && !isObject(b)) return !Object.is(a, b)
+  if ((a !== null && !isObject(a)) || (b !== null && !isObject(b))) return true
+  const left = (a ?? {}) as Record<string, unknown>
+  const right = (b ?? {}) as Record<string, unknown>
   return [...new Set([...Object.keys(left), ...Object.keys(right)])].some((key) => differs(left[key], right[key]))
+}
+
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null
 }
 
 function plain(value: unknown): unknown {
   const each = typeof value === 'string' ? value.trim() : value
-  return each === '' || each === undefined ? null : each
+  return each === '' || each === false || each === undefined ? null : each
 }
