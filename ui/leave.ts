@@ -470,7 +470,7 @@ export function bareAddress(url: string): string {
  * Пробелы по краям и пустое — не правка: `''`, `null`, снятая галочка, пустой
  * список и отсутствие поля записи не различают, и вопрос о них был бы ложным.
  * Ноль — не пустое. Порядок в списке и `45` против `'45'` — различие: приводит
- * к одному виду сама форма.
+ * к одному виду сама форма. `Set` и `Map` сравниваются по составу.
  */
 export function differs(saved: unknown, draft: unknown): boolean {
   const a = plain(saved)
@@ -487,6 +487,13 @@ function isObject(value: unknown): value is object {
 }
 
 function plain(value: unknown): unknown {
+  // У них нет своих полей: без этого любые два были бы равны, и набранное ушло бы молча.
+  if (value instanceof Set) return plain(new Map([...value].map((each) => [each, true])))
+  if (value instanceof Map) {
+    if (value.size === 0) return null
+    // Ключ-объект строкой не станет («[object Object]» у всех): тогда — списком, с порядком.
+    return [...value.keys()].some(isObject) ? [...value] : Object.fromEntries(value)
+  }
   const each = typeof value === 'string' ? value.trim() : value
   return each === '' || each === false || each === undefined ? null : each
 }
