@@ -17,6 +17,8 @@
  * Без React; решение — чистой `createWaiting`, проверяется тестом.
  */
 
+import { hasUnsaved, leaveQuietly } from './leave.ts'
+
 /** Как часто спрашивать о новой сборке: холодного старта на телефоне не бывает неделями. */
 const CHECK_MS = 60 * 60 * 1000
 
@@ -187,11 +189,14 @@ export const updateOffer = {
  */
 export function updateQuietly(registerSW: RegisterSW, db: Writes): void {
   const typed = createTyped<HTMLInputElement | HTMLTextAreaElement>()
+  // Набранное видно по полям, а выбранное чипом или галочкой — только со слов формы (Я-64).
+  const anything = () => typed.any() || hasUnsaved()
   const waiting = createWaiting({
     now: Date.now,
     hidden: () => document.visibilityState === 'hidden',
-    typed: typed.any,
-    reload: () => window.location.reload(),
+    typed: anything,
+    // Решено уже здесь: вопрос браузера поверх — лишний.
+    reload: () => leaveQuietly(() => window.location.reload()),
     later: (run, ms) => void setTimeout(run, ms),
     offer(value) {
       if (offered === value) return
@@ -200,7 +205,7 @@ export function updateQuietly(registerSW: RegisterSW, db: Writes): void {
     },
   })
   apply = waiting.go
-  unsaved = typed.any
+  unsaved = anything
   db.onChange(waiting.wrote)
 
   // На захвате: до обработчиков приложения и мимо их `stopPropagation`.
