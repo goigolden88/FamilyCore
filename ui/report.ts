@@ -4,6 +4,8 @@
  *
  * Отчёт — только техника: ни записей, ни имени репозитория данных. Он уходит
  * в публичный issue или в мессенджер, и человек видит его целиком до отправки.
+ * Тот же журнал проход синхронизации кладёт в репозиторий данных (Я-65) — что
+ * в нём лежит, что вымарано и что туда не попадает, решает `core/errors.ts`.
  *
  * Сборка отчёта и адрес issue — чистые функции с тестами. Ниже — журнал:
  * ловля необработанных ошибок страницы и запись в `settings` базы приложения —
@@ -11,33 +13,22 @@
  */
 
 import type { KeyValue } from '../core/db.ts'
+import { cleanMessage, cleanWhere, ERROR_KEYS, ERROR_LOG_SIZE, isNoise, mergeErrors } from '../core/errors.ts'
+import type { AppError } from '../core/errors.ts'
 import type { SyncState } from '../core/sync.ts'
-
-/** Одна ошибка страницы: когда, текст, на каком экране. */
-export type AppError = { at: string; message: string; where: string }
-
-/** Сколько ошибок помнить. Хватает, чтобы увидеть повтор, и адрес issue не раздувается. */
-export const ERROR_LOG_SIZE = 10
 
 /** Длиннее сообщение обрезается: стек минифицированной сборки ничего не скажет. */
 const MESSAGE_MAX = 300
 
-/** Ключ в `settings`. Не синхронизируется: у каждого устройства свои ошибки. */
-const KEY = 'errorLog'
+export { ERROR_LOG_SIZE }
+export type { AppError }
 
 /** Заголовок issue. Человек поправит его, прежде чем отправить. */
 export const ISSUE_TITLE = 'Ошибка в приложении'
 
-function isAppError(value: unknown): value is AppError {
-  if (typeof value !== 'object' || value === null) return false
-  const { at, message, where } = value as { at?: unknown; message?: unknown; where?: unknown }
-  return typeof at === 'string' && typeof message === 'string' && typeof where === 'string'
-}
-
-/** Новая ошибка — первой, старые обрезаются. Мусор в настройках отбрасывается. */
+/** Новая ошибка — первой, повтор — счётом. Мусор в настройках отбрасывается. */
 export function appendError(stored: unknown, error: AppError, size: number = ERROR_LOG_SIZE): AppError[] {
-  const previous = Array.isArray(stored) ? stored.filter(isAppError) : []
-  return [error, ...previous].slice(0, size)
+  return mergeErrors(stored, [error], size)
 }
 
 /** Первая строка сообщения, обрезанная. */
@@ -108,7 +99,9 @@ export function reportText(facts: ReportFacts): string {
   } else {
     lines.push(`Ошибки приложения, последние ${facts.errors.length}:`)
     for (const error of facts.errors) {
-      lines.push(`- ${when(error.at)} · ${error.where} · ${error.message}`)
+      const again = (error.count ?? 1) > 1 ? ` · раз: ${error.count}, первый — ${when(error.first ?? error.at)}` : ''
+      const older = error.built && error.built !== facts.built ? ` · сборка ${when(error.built)}` : ''
+      lines.push(`- ${when(error.at)} · ${error.where} · ${error.message}${again}${older}`)
     }
   }
 
@@ -141,11 +134,19 @@ export function issueUrl(
 
 // ─── Журнал ────────────────────────────────────────────────────────────────
 
-/** Записи журнала идут очередью: две ошибки разом не должны затереть друг друга. */
-let writes: Promise<void> = Promise.resolve()
-
-/** Куда пишется журнал. Приходит в `listenErrors`; до этого ошибки не пишутся. */
+/** Куда пишется журнал. Приходит в `listenErrors`; до этого ошибки ждут в памяти. */
 let journal: KeyValue | null = null
+
+/** Ещё не записанное, новое первым: копится, пока база занята или не открылась. */
+let unsaved: AppError[] = []
+
+/** Идущая запись — одна: две ошибки разом не должны затереть друг друга. */
+let saving: Promise<void> | null = null
+
+/** Через сколько повторить не вышедшую запись. */
+const SAVE_AGAIN_MS = 60_000
+
+let again: ReturnType<typeof setTimeout> | null = null
 
 /**
  * Экран, на котором случилась ошибка, — путь без запроса (Р-66 «Делу Время»). В запросе
@@ -157,19 +158,60 @@ export function screenPath(hash: string): string {
   return path === '' || path === '#' ? '#/' : path
 }
 
-function record(message: string): void {
+/** Время сборки; у тестов ядра и у сборки без него — пусто. */
+function buildTime(): string {
+  return typeof __BUILD_TIME__ === 'string' ? __BUILD_TIME__ : ''
+}
+
+/**
+ * Когда случилось. Раньше своей сборки ошибка случиться не могла: часы
+ * устройства отстали, и по ним она сразу числилась бы давней.
+ */
+export function occurredAt(now: string, built: string): string {
+  return now < built ? built : now
+}
+
+function record(message: string, source: string): void {
+  if (isNoise(message, source)) return
+  const built = buildTime()
   const error: AppError = {
-    at: new Date().toISOString(),
-    message: shortMessage(message),
-    where: screenPath(location.hash),
+    at: occurredAt(new Date().toISOString(), built),
+    // Сначала вымарать, потом резать: у обрезанной цитаты нет второй кавычки.
+    message: shortMessage(cleanMessage(message)),
+    where: cleanWhere(screenPath(location.hash)),
+    ...(built === '' ? {} : { built }),
   }
-  writes = writes.then(async () => {
-    try {
-      if (journal) await journal.set(KEY, appendError(await journal.get<unknown>(KEY), error))
-    } catch {
-      // Журнал — не повод падать. И не повод писать в журнал.
+  unsaved = mergeErrors(unsaved, [error])
+  void save()
+}
+
+/** Дописывает накопленное в журнал. Ошибка в цикле — одна запись в базу за раз, а не тысяча. */
+function save(): Promise<void> {
+  saving ??= (async () => {
+    while (journal && unsaved.length > 0) {
+      const batch = unsaved
+      unsaved = []
+      try {
+        await journal.set(ERROR_KEYS.log, mergeErrors(await journal.get<unknown>(ERROR_KEYS.log), batch))
+      } catch {
+        // Журнал — не повод падать. И не повод писать в журнал. База занята или
+        // не открылась — помеха чаще уходит сама.
+        unsaved = mergeErrors(batch, unsaved)
+        again ??= setTimeout(() => {
+          again = null
+          void save()
+        }, SAVE_AGAIN_MS)
+        return
+      }
     }
+  })().finally(() => {
+    saving = null
   })
+  return saving
+}
+
+function stackOf(value: unknown): string {
+  return value instanceof Error ? (value.stack ?? '') : ''
 }
 
 function describe(value: unknown): string {
@@ -187,19 +229,32 @@ function describe(value: unknown): string {
 export function listenErrors(settings: KeyValue): void {
   journal = settings
   window.addEventListener('error', (event) => {
-    record(event.error instanceof Error ? describe(event.error) : event.message)
+    record(event.error instanceof Error ? describe(event.error) : event.message, `${event.filename}\n${stackOf(event.error)}`)
   })
   window.addEventListener('unhandledrejection', (event) => {
-    record(describe(event.reason))
+    record(describe(event.reason), stackOf(event.reason))
   })
+  void rememberBuild(settings)
+}
+
+/** Какая сборка стоит здесь: по ней видно, повторялась ли ошибка на новой (Я-65). */
+async function rememberBuild(settings: KeyValue): Promise<void> {
+  const built = buildTime()
+  if (built === '') return
+  try {
+    if ((await settings.get<string>(ERROR_KEYS.built)) !== built) await settings.set(ERROR_KEYS.built, built)
+  } catch {
+    // База не открылась — запишется следующим запуском.
+  }
 }
 
 export async function readErrors(settings: KeyValue): Promise<AppError[]> {
-  const stored = await settings.get<unknown>(KEY)
-  return Array.isArray(stored) ? stored.filter(isAppError) : []
+  await save()
+  return mergeErrors(await settings.get<unknown>(ERROR_KEYS.log), [])
 }
 
 export async function clearErrors(settings: KeyValue): Promise<void> {
-  await writes
-  await settings.remove(KEY)
+  await save()
+  unsaved = []
+  await settings.remove(ERROR_KEYS.log)
 }

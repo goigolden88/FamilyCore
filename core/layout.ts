@@ -32,6 +32,12 @@ import type { AppConfig, Base, Place, StoreMap, StoreOf } from './model.ts'
  */
 export const SUMMARY_PATH = 'summary.json'
 
+/**
+ * Папка ошибок приложения (Я-65): по файлу на устройство, `.errors/<метка>.json`.
+ * Хранилищу её занимать нельзя; `storeOf` её не знает.
+ */
+export const ERRORS_DIR = '.errors'
+
 export type RepoFile = {
   path: string
   content: string
@@ -239,6 +245,7 @@ export function createLayout<R extends StoreMap>(config: AppConfig<R>) {
     if (config.summary) {
       rows.push(`| \`${SUMMARY_PATH}\` | срез итогов для метаприложения семьи: считает приложение, само его не читает |`)
     }
+    rows.push(`| \`${ERRORS_DIR}/\` | ошибки приложения, по файлу на устройство: техника без записей, для метаприложения семьи |`)
     return rows
   }
 
