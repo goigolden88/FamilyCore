@@ -16,7 +16,7 @@
 
 import type { DateStr } from './dates.ts'
 import { DEMO_SUFFIX } from './demo.ts'
-import { SUMMARY_PATH } from './layout.ts'
+import { ERRORS_DIR, SUMMARY_PATH } from './layout.ts'
 import type { SummaryBody } from './summary.ts'
 
 // ─── Общая часть ───────────────────────────────────────────────────────────
@@ -218,6 +218,10 @@ export function checkConfig<R extends StoreMap>(config: AppConfig<R>): void {
     const place = config.places[store] as Place<unknown> | undefined
     if (place?.split === 'none' && place.path === SUMMARY_PATH) {
       problems.push(`«${store}» лежит в ${SUMMARY_PATH} — это место среза итогов (Я-16)`)
+    }
+    const at = place?.split === 'none' ? place.path : place?.dir
+    if (at === ERRORS_DIR || at?.startsWith(`${ERRORS_DIR}/`)) {
+      problems.push(`«${store}» лежит в ${ERRORS_DIR} — это место ошибок приложения (Я-65)`)
     }
   }
   for (const store of config.v1Stores) {
