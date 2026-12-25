@@ -75,6 +75,13 @@ export function github(next: () => number, arrived: (path: string, method: strin
   return {
     fetch,
     refused: () => refused,
+    /** Сколько коммитов в ветке, вместе с самым первым. */
+    commits: () => {
+      let count = 0
+      for (let at: string | null = head; at !== null; at = commits.get(at)?.parent ?? null) count += 1
+      return count
+    },
+    paths: () => Object.keys(trees.get(commits.get(head)?.tree ?? '') ?? {}).sort(),
     file: (path: string) => blobs.get(trees.get(commits.get(head)?.tree ?? '')?.[path] ?? '') ?? '',
     text: () => {
       const files = trees.get(commits.get(head)?.tree ?? '') ?? {}
