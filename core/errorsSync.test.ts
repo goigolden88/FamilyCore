@@ -286,6 +286,27 @@ describe('ошибки обмену не мешают', () => {
     expect(posts).toBe(2)
   })
 
+  it.each([422, 500])('отвечает %i — одни ошибки ждут час; с записями едут сразу', async (status) => {
+    const phone = await device()
+    await phone.sync.syncNow()
+    await phone.fail('сломалось')
+    let posts = 0
+    vi.stubGlobal('fetch', (async (url: string, init: RequestInit = {}) => {
+      if ((init.method ?? 'GET') === 'GET') return server.fetch(url, init)
+      posts += 1
+      return new Response(JSON.stringify({ message: 'Repository rule violations found' }), { status })
+    }) as typeof fetch)
+    for (let turn = 0; turn < 30; turn += 1) {
+      await phone.sync.syncNow()
+      later(MINUTE)
+    }
+    expect(posts).toBe(1)
+    vi.stubGlobal('fetch', server.fetch)
+    await phone.db.put('shelves', book('обед'))
+    await phone.sync.syncNow()
+    expect(seen()).toHaveLength(1)
+  })
+
   it('отказ не держит ошибки, когда едут записи', async () => {
     const phone = await device()
     await phone.sync.syncNow()

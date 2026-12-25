@@ -107,12 +107,13 @@ export function mergeErrors(stored: unknown, added: readonly AppError[], size: n
  * Журнал после перевода часов: стоявшее впереди больше чем на день прижимается
  * к нынешнему времени — иначе ошибка с часов, спешивших на год, жила бы этот
  * год. `built` — сборка, которая здесь стоит: раньше неё «сейчас» не бывает,
- * часы отстали. null — менять нечего.
+ * значит отстали сами часы, и судить по ним о времени ошибок нельзя. null —
+ * менять нечего.
  */
 export function settleClock(stored: unknown, now: number, built: string): AppError[] | null {
-  const today = new Date(now).toISOString()
-  const latest = today < built ? built : today
-  const limit = Date.parse(latest) + DAY_MS
+  const latest = new Date(now).toISOString()
+  if (latest < built) return null
+  const limit = now + DAY_MS
   const log = mergeErrors(stored, [])
   if (!log.some(({ at }) => Date.parse(at) > limit)) return null
   return log.map((error) => {
@@ -169,8 +170,12 @@ function pair(match: string, before: string, first: string, second: string, rest
   return rest === '' && (file || media) ? match : `${before}…`
 }
 
+/** После этих слов число — место в тексте или версия: «position 4821», «version 1.12.10», «v1.12.10». */
+const BEFORE_TECH = /(?:^|[^\wа-яё])(?:(?:position|line|column|version|верси[а-яё]*)\s|v\d+\.)$/i
+
 /** Сумма, телефон — многоточием; день и месяц, код ответа, «line 1 column 49» остаются. */
-function number(match: string, before: string, digits: string): string {
+function number(match: string, before: string, digits: string, at: number, text: string): string {
+  if (BEFORE_TECH.test(text.slice(Math.max(0, at - 20), at) + before)) return match
   const day = /^(?:19|20)\d\d-\d\d(?:-\d\d)?$/.test(digits)
   const long = digits.replace(/\D/g, '').length >= 4 || /[.,]\d\d$/.test(digits)
   return long && !day ? `${before}…` : match
@@ -206,9 +211,9 @@ export function cleanMessage(message: string): string {
     // Что после «?» в адресе: `#/inbox?shared=…`, аргументы ошибки React.
     .replace(/([^\s?]*[/#][^\s?]*)\?\S*/g, '$1')
     .replace(/#\/[^\s"'«»“”„‘’`)]*/g, cleanWhere)
-    // Ключи: GitHub, Claude, Google, бот Telegram, JWT; любое длинное слово с цифрами.
+    // Ключи: GitHub, Claude, Google, Amazon, Groq, бот Telegram, JWT; любое длинное слово с цифрами.
     .replace(/\bdata:[\w/+.-]*;base64,\S*/g, 'data:…')
-    .replace(/\b(?:gh[a-z]_|github_pat_|AIza|eyJ)[\w.-]+|\bsk-[\w-]{12,}|(?:\bbot)?\d{6,}:[\w-]{5,}/g, '…')
+    .replace(/\b(?:gh[a-z]_|github_pat_|AIza|AKIA|gsk_|eyJ)[\w.-]+|\bsk-[\w-]{12,}|(?:\bbot)?\d{6,}:[\w-]{5,}/g, '…')
     .replace(/\b(Bearer\s+)\S+/gi, '$1…')
     .replace(/((?:token|key|secret|password|пароль)=|(?:token|secret|password|пароль):\s*)[^\s&,;]+/gi, '$1…')
     .replace(/[\w-]{24,}/g, (word) => (/\d/.test(word) ? '…' : word))
