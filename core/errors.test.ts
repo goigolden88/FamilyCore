@@ -14,6 +14,7 @@ import {
   parseErrors,
   sendable,
   sentNow,
+  settleClock,
   worthCommit,
   type AppError,
   type SentError,
@@ -40,7 +41,19 @@ describe('содержимое записей в текст ошибки не п
     ['Error: «Обед «У Пети»» не найден', 'Error: «…» не найден'],
     ['Error: текст «оборван на полусл', 'Error: текст «…'],
     ['RangeError: Cannot convert "1500 с чаевыми" to a BigInt', 'RangeError: Cannot convert "…" to a BigInt'],
-    ['Error: нет «Кофе» и «amount»', 'Error: нет «…» и «amount»'],
+    ['Error: нет «Кофе» и «amountOf»', 'Error: нет «…» и «amountOf»'],
+    // Одно латинское слово — и имя, и категория: в кавычках приложения его не оставляем.
+    ['Error: у «Zdrowie» нет категории', 'Error: у «…» нет категории'],
+    ['SyntaxError: JSON Parse error: Unexpected identifier "Ivanova"', 'SyntaxError: JSON Parse error: Unexpected identifier "…"'],
+    ["Error: нет 'Ivanova'", "Error: нет '…'"],
+    ['Error: ’Аня’, ‘Боря’ и „Вася“', 'Error: ‘…’, ‘…’ и „…“'],
+    ['ZodError: [{"path":["name"],"received":"Ivanova"}]', 'ZodError: {…}'],
+    ['Error: ответ {"name":"Ivanova","sum":48', 'Error: ответ {…}'],
+    ['Error: Не сошлось: 1 250 000 ₽ вместо 48 zł и 12,50', 'Error: Не сошлось: … вместо … и …'],
+    ['Error: Не сошлось: 250000, -1500, 1500руб', 'Error: Не сошлось: …, -…, …'],
+    ['Error: письмо на ivan.petrov@gmail.com не ушло', 'Error: письмо на … не ушло'],
+    ['Error: телефон +7 921 555-12-34 уже есть, 8(921)555-12-34 тоже', 'Error: телефон … уже есть, … тоже'],
+    ['Error: http://localhost/#/dish/Борщ и #/cat/Zdrowie', 'Error: http://localhost/#/dish/… и #/cat/…'],
   ])('%s', (raw, clean) => {
     expect(cleanMessage(raw)).toBe(clean)
   })
@@ -64,8 +77,43 @@ describe('содержимое записей в текст ошибки не п
     expect(cleanMessage(refused as string)).not.toMatch(/ZlotyData/)
   })
 
+  it('ключи и имя репозитория — без слов «репозиторий» и «github.com» тоже', () => {
+    for (const secret of [
+      'sk-ant-api03-AbCdEf-123456',
+      'AIzaSyA-1234567890abcdefghijklmnopqrstuv',
+      'bot123456:AAExyz_abc',
+      '123456789:AAExyzabcAAExyzabcAAExyzabc',
+      'eyJhbGciOi.eyJzdWIi.c2ln',
+      'user:secret@example.com',
+      'me/ZlotyData',
+      'https://raw.githubusercontent.com/me/ZlotyData/main/x.json',
+      'me/ZlotyData/git/trees',
+    ]) {
+      expect(cleanMessage(`Error: ${secret} не принят`)).not.toMatch(/AbCd|SyA|AAE|eyJ|secret|me\/|ZlotyData/)
+    }
+    expect(cleanMessage('Error: https://a.b/x#token=abc и password=qwe')).not.toMatch(/abc|qwe/)
+  })
+
+  it('обрезанный посреди цитаты — без цитаты; база64 и чужой текст страницу не вешают', () => {
+    const noisy = Array.from({ length: 8000 }, (_, i) => 'Ab1+/xYz9'[(i * i + 7 * i) % 9]).join('')
+    for (const long of [`data:image/jpeg;base64,${noisy}`, '« '.repeat(4000), '" '.repeat(4000), '1 '.repeat(4000), 'a/'.repeat(4000), `x${"'".repeat(8000)}`]) {
+      const from = performance.now()
+      cleanMessage(`TypeError: ${long}`)
+      expect(performance.now() - from).toBeLessThan(150)
+    }
+    expect(cleanMessage(`SyntaxError: "Обед с Аней ${'и чай '.repeat(300)}" is not valid JSON`)).toBe('SyntaxError: "…')
+    expect(cleanMessage(`Error: ${'слово '.repeat(165)} ivan.petrov@gmail.com`)).not.toContain('ivan')
+  })
+
   it('имена из кода остаются — без них ошибку не найти', () => {
     for (const message of [
+      "TypeError: undefined is not an object (evaluating 'e.items[0].name')",
+      "TypeError: e.items.map is not a function. (In 'e.items.map((e)=>e.id)', 'e.items.map' is undefined)",
+      "NotFoundError: Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
+      `TypeError: can't access property "name", x is undefined`,
+      "SyntaxError: Expected ',' or '}' after property value in JSON at position 48 (line 1 column 49)",
+      'Error: файл entries/2026-12.json: запись 3 без id',
+      'Error: GitHub ответил 502',
       "TypeError: Cannot read properties of undefined (reading 'amount')",
       "DataError: Failed to execute 'put' on 'IDBObjectStore': Evaluating the object store's key path did not yield a value.",
       "ReferenceError: Can't find variable: foo, it doesn't exist",
@@ -87,6 +135,7 @@ describe('содержимое записей в текст ошибки не п
     expect(cleanWhere('#/cycle/01JFMZ3N8Q5W7X2K4R6T9V0B1C')).toBe('#/cycle/…')
     expect(cleanWhere('#/day/2026-12-24/edit')).toBe('#/day/…/edit')
     expect(cleanWhere('#/dish/%D0%B1%D0%BE%D1%80%D1%89')).toBe('#/dish/…')
+    expect(cleanWhere('#/person/Ivanova')).toBe('#/person/…')
   })
 })
 
@@ -124,7 +173,16 @@ describe('шум человека не зовёт', () => {
   })
 
   it('настоящие — не шум', () => {
-    for (const message of ["TypeError: Cannot read properties of null (reading 'day')", 'QuotaExceededError: место кончилось', 'без текста']) {
+    for (const message of [
+      "TypeError: Cannot read properties of null (reading 'day')",
+      'QuotaExceededError: место кончилось',
+      'без текста',
+      // Отменилась запись в базу — у человека не сохранилось. Chrome, Safari, Firefox.
+      'AbortError: The transaction was aborted, so the request cannot be fulfilled.',
+      'AbortError: Transaction aborted',
+      'AbortError: A request was aborted, for example through a call to IDBTransaction.abort.',
+      'TimeoutError: Transaction timed out due to inactivity.',
+    ]) {
       expect(isNoise(message)).toBe(false)
     }
   })
@@ -152,6 +210,16 @@ describe('журнал', () => {
     expect(sendable(old, NOW)).toEqual([
       { at: ago(DAY), message: 'Error: «…» нет', where: '#/day/…', first: ago(2 * DAY), count: 2, built: '' },
     ])
+  })
+
+  it('время впереди часов прижимается к ним, но не раньше сборки: иначе жила бы год', () => {
+    const [built, ahead] = ['2026-12-20T00:00:00.000Z', '2027-12-25T10:00:00.000Z']
+    const log = [error('спешили', { at: ahead, first: ahead, count: 2 }), error('вовремя'), 'мусор']
+    expect(settleClock(log, NOW, built)).toEqual([error('спешили', { at: ago(0), first: ago(0), count: 2 }), error('вовремя')])
+    // Часы, наоборот, отстали: вперёд уехали не ошибки, а они сами.
+    expect(settleClock([error('вовремя')], NOW - 300 * DAY, built)).toEqual([error('вовремя', { at: built })])
+    expect(settleClock([error('вовремя')], NOW, built)).toBeNull()
+    expect(settleClock(undefined, NOW, built)).toBeNull()
   })
 
   it(`не повторялась ${ERROR_DAYS} дней — уходит; время впереди часов — остаётся`, () => {
@@ -183,7 +251,10 @@ describe('стоят ли ошибки своего коммита', () => {
 
   it('часы перевели назад или настройка испорчена — не ждём', () => {
     expect(worthCommit(sentNow([one], NOW + 400 * DAY), [two], NOW)).toBe(true)
-    expect(worthCommit({ at: Number.NaN, kinds: '' }, [two], NOW)).toBe(true)
+    for (const broken of [{ at: Number.NaN, kinds: '' }, null, 'мусор', {}]) {
+      expect(worthCommit(broken as never, [two], NOW)).toBe(true)
+      expect(worthCommit(broken as never, [], NOW)).toBe(broken !== null && typeof broken === 'object' && 'at' in broken)
+    }
   })
 })
 
@@ -241,7 +312,7 @@ describe('файл устройства', () => {
       { id: 'b', file: { device: 'Windows, Chrome', built: '2', errors: [sent({ count: 2, at: ago(HOUR), first: ago(5 * DAY), built: '1' })] } },
       { id: 'a', file: { device: 'Android, Chrome', built: '2', errors: [sent({ built: '2' }), sent({ message: 'другая', at: ago(DAY) })] } },
     ]
-    const all = gatherErrors(files)
+    const all = gatherErrors(files, NOW)
     expect(all).toHaveLength(2)
     expect(all[0]).toMatchObject({
       message: 'сломалось',
@@ -253,24 +324,30 @@ describe('файл устройства', () => {
       // На телефоне случилась уже на нынешней сборке.
       quiet: false,
     })
-    expect(gatherErrors([...files].reverse())).toEqual(all)
+    expect(gatherErrors([...files].reverse(), NOW)).toEqual(all)
+  })
+
+  it(`давняя не показывается: файл стёртой базы никто не опустошит`, () => {
+    const file = (at: string) => ({ id: at, file: { device: 'x', built: '', errors: [sent({ at })] } })
+    expect(gatherErrors([file(ago((ERROR_DAYS + 1) * DAY)), file(ago(DAY))], NOW)).toMatchObject([{ count: 3, devices: ['x'] }])
+    expect(gatherErrors([file(ago((ERROR_DAYS + 1) * DAY))], NOW)).toEqual([])
   })
 
   it('«не повторялась на новой сборке» — когда так на всех устройствах', () => {
     const at = (built: string) => ({ device: 'x', built: '3', errors: [sent({ built })] })
-    expect(gatherErrors([{ id: 'a', file: at('1') }, { id: 'b', file: at('2') }])[0]?.quiet).toBe(true)
-    expect(gatherErrors([{ id: 'a', file: at('1') }, { id: 'b', file: at('3') }])[0]?.quiet).toBe(false)
-    expect(gatherErrors([{ id: 'a', file: at('') }])[0]?.quiet).toBe(false)
+    expect(gatherErrors([{ id: 'a', file: at('1') }, { id: 'b', file: at('2') }], NOW)[0]?.quiet).toBe(true)
+    expect(gatherErrors([{ id: 'a', file: at('1') }, { id: 'b', file: at('3') }], NOW)[0]?.quiet).toBe(false)
+    expect(gatherErrors([{ id: 'a', file: at('') }], NOW)[0]?.quiet).toBe(false)
   })
 
   it('скрытая возвращается, когда повторилась, — и на устройстве, чьи часы отстают', () => {
     const file = (over: Partial<SentError>) => ({ device: 'x', built: '', errors: [sent(over)] })
-    const before = gatherErrors([{ id: 'a', file: file({}) }, { id: 'b', file: file({ at: ago(300 * DAY) }) }])[0]!
+    const before = gatherErrors([{ id: 'a', file: file({}) }, { id: 'b', file: file({ at: ago(20 * DAY) }) }], NOW)[0]!
     const seen = new Set(before.marks)
     expect(isHidden(before, seen)).toBe(true)
-    const again = gatherErrors([{ id: 'a', file: file({}) }, { id: 'b', file: file({ at: ago(299 * DAY), count: 4 }) }])[0]!
+    const again = gatherErrors([{ id: 'a', file: file({}) }, { id: 'b', file: file({ at: ago(19 * DAY), count: 4 }) }], NOW)[0]!
     expect(isHidden(again, seen)).toBe(false)
     // Файл стёртого устройства исчез — старое от этого новым не стало.
-    expect(isHidden(gatherErrors([{ id: 'a', file: file({}) }])[0]!, seen)).toBe(true)
+    expect(isHidden(gatherErrors([{ id: 'a', file: file({}) }], NOW)[0]!, seen)).toBe(true)
   })
 })

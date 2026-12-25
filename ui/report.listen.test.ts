@@ -71,6 +71,38 @@ describe('ошибка страницы ложится в журнал', () => {
     expect(log()[0]?.message).toBe(`SyntaxError: Unexpected token '…', "…" is not valid JSON`)
   })
 
+  it('запись в базу отменилась — не шум: у человека не сохранилось', async () => {
+    await start()
+    for (const name of ['AbortError', 'TimeoutError']) {
+      const reason = new DOMException('The transaction was aborted, so the request cannot be fulfilled.', name)
+      listeners.get('unhandledrejection')?.({ reason })
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    expect(log()).toHaveLength(2)
+  })
+
+  it('отчёт в публичный issue: записанное прежней сборкой вымарано, как и в файле', async () => {
+    stored.set('errorLog', [
+      { at: '2026-12-20T10:00:00.000Z', message: 'SyntaxError: "зарплата 250000" is not valid JSON', where: '#/person/Аня' },
+      { at: '2026-12-19T10:00:00.000Z', message: 'SyntaxError: "отпуск 3000" is not valid JSON', where: '#/person/Боря' },
+    ])
+    const { readErrors } = await start()
+    expect(await readErrors(settings)).toEqual([
+      { at: '2026-12-20T10:00:00.000Z', message: 'SyntaxError: "…" is not valid JSON', where: '#/person/…', first: '2026-12-19T10:00:00.000Z', count: 2 },
+    ])
+  })
+
+  it('часы спешили на год и поправились — ошибка не живёт этот год', async () => {
+    stored.set('errorLog', [{ at: '2027-12-25T10:00:00.000Z', message: 'Error: раз', where: '#/' }])
+    await start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(log()).toMatchObject([{ at: '2026-12-25T10:00:00.000Z', message: 'Error: раз' }])
+    writes = 0
+    await start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(writes).toBe(0)
+  })
+
   it('шум и чужие скрипты не пишутся', async () => {
     await start()
     writes = 0

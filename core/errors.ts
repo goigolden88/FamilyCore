@@ -48,7 +48,7 @@ export type AppError = {
 /** Сколько разных ошибок помнить. Повтор места не занимает. */
 export const ERROR_LOG_SIZE = 10
 
-/** Не повторялась столько дней — уходит из журнала, а за ним и из файла. */
+/** Не повторялась столько дней — не едет в файл и не показывается метаприложением. */
 export const ERROR_DAYS = 30
 
 const DAY_MS = 86_400_000
@@ -62,10 +62,16 @@ export function isAppError(value: unknown): value is AppError {
 
 /**
  * Одна ли это ошибка: тот же текст на том же экране. Слова с цифрами не в счёт —
- * иначе «нет записи 01H…» в цикле была бы каждый раз новой.
+ * иначе «нет записи 01H…» в цикле была бы каждый раз новой. Знак — тот же, что
+ * у вымарывания: «48 zł» и «7» — одна ошибка.
  */
 export function kindOf({ message, where }: Pick<AppError, 'message' | 'where'>): string {
-  return `${message.replace(/[\w-]*\d[\w-]*/g, '#')} @ ${where}`
+  return `${message.replace(/[\w-]*\d[\w-]*/g, '…')} @ ${where}`
+}
+
+/** Давняя. Непонятное время — нет: врали часы, а ошибка была. */
+function isOld({ at }: AppError, now: number): boolean {
+  return now - Date.parse(at) > ERROR_DAYS * DAY_MS
 }
 
 function countOf({ count }: AppError): number {
@@ -97,54 +103,148 @@ export function mergeErrors(stored: unknown, added: readonly AppError[], size: n
   return [...kinds.values()].slice(0, size)
 }
 
+/**
+ * Журнал после перевода часов: стоявшее впереди больше чем на день прижимается
+ * к нынешнему времени — иначе ошибка с часов, спешивших на год, жила бы этот
+ * год. `built` — сборка, которая здесь стоит: раньше неё «сейчас» не бывает,
+ * часы отстали. null — менять нечего.
+ */
+export function settleClock(stored: unknown, now: number, built: string): AppError[] | null {
+  const today = new Date(now).toISOString()
+  const latest = today < built ? built : today
+  const limit = Date.parse(latest) + DAY_MS
+  const log = mergeErrors(stored, [])
+  if (!log.some(({ at }) => Date.parse(at) > limit)) return null
+  return log.map((error) => {
+    if (!(Date.parse(error.at) > limit)) return error
+    return { ...error, at: latest, ...(error.first !== undefined && error.first > latest ? { first: latest } : {}) }
+  })
+}
+
 // ─── Что вымарывается ──────────────────────────────────────────────────────
 
-/** В кавычках остаётся только имя из кода: `amount`, `IDBObjectStore`, `norm.total`. */
+/** Длиннее не разбирается: правила ниже ищут пары, и на 8 КБ время шло на секунды. */
+const CLEAN_MAX = 1000
+
+/** Имя из кода: `amount`, `IDBObjectStore`, `norm.total`. */
 const CODE_NAME = /^[A-Za-z_$][\w$.:-]{0,59}$/
 
-function quoted(open: string, inside: string, close: string): string {
-  return CODE_NAME.test(inside) ? `${open}${inside}${close}` : `${open}…${close}`
+/** Имя из кода и ничто другое: в нём точка, подчёркивание или горб. */
+const SURE_NAME = /^(?=.*(?:[a-z][A-Z]|[._:$]))[A-Za-z_$][\w$.:-]{0,59}$/
+
+/** Одно слово с большой буквы: и `Node`, и фамилия. */
+const PROPER = /^[A-Z][a-z]+$/
+
+/** Перед таким словом браузер называет свой класс: «on 'Node'», «of type 'Blob'». */
+const BEFORE_CLASS = /\b(?:on|type|construct|instance of) $/
+
+/** Здесь Safari цитирует код, а не данные. */
+const BEFORE_CODE = /(?:\bevaluating|\(In) $/
+
+/** Число с разбивкой: «1 250 000», «48,50», «+7 (921) 555-12-34». */
+const NUMBER = String.raw`\d+(?:(?:[\s.,-]|\s?[()]\s?)\d+)*`
+const NUMBERS = new RegExp(String.raw`(^|[^\w-]|\s-)\+?(${NUMBER})(?![\w-])`, 'g')
+const PRICE = new RegExp(String.raw`${NUMBER}\s?(?:[₽€$£]|zł|(?:zl|pln|usd|eur|rub)\b|руб[а-яё]*|р\.|злот[а-яё]*)`, 'gi')
+const PRICE_AFTER = new RegExp(String.raw`(^|[\s(=:])[₽€$£]\s?${NUMBER}`, 'g')
+
+/** Одиночная кавычка — ещё и апостроф: «Can't find variable» не цитата. */
+const SINGLE = /(^|[\s([,:=])'([^'\n]*)'(?![\w'])/g
+
+function single(match: string, before: string, inside: string, at: number, text: string): string {
+  const lead = text.slice(Math.max(0, at - 20), at) + before
+  const code =
+    /^[^\p{L}\p{N}]{1,3}$/u.test(inside) ||
+    (BEFORE_CODE.test(lead) && /^[ -~]+$/.test(inside)) ||
+    (CODE_NAME.test(inside) && (!PROPER.test(inside) || BEFORE_CLASS.test(lead)))
+  return code ? match : `${before}'…'`
+}
+
+/**
+ * `владелец/репозиторий` — и без слов вокруг. Похожее на путь к файлу из двух
+ * частей (`entries/2026-12.json`) и на вид содержимого (`image/png`) остаётся.
+ */
+function pair(match: string, before: string, first: string, second: string, rest: string): string {
+  const file = /\.(?:json|[jt]sx?|css|svg|png|html|md)$/.test(second)
+  const media = /^(?:application|image|text|audio|video|font)$/.test(first)
+  return rest === '' && (file || media) ? match : `${before}…`
+}
+
+/** Сумма, телефон — многоточием; день и месяц, код ответа, «line 1 column 49» остаются. */
+function number(match: string, before: string, digits: string): string {
+  const day = /^(?:19|20)\d\d-\d\d(?:-\d\d)?$/.test(digits)
+  const long = digits.replace(/\D/g, '').length >= 4 || /[.,]\d\d$/.test(digits)
+  return long && !day ? `${before}…` : match
 }
 
 /**
  * Текст ошибки без содержимого записей, адресов и доступа. Ошибка уходит
  * в репозиторий данных и в отчёт, а отчёт — в публичный issue.
  *
- * Правило грубое: всё в кавычках, что не похоже на имя из кода, — многоточием.
- * Браузер цитирует там данные («"Привет"… is not valid JSON»), приложение —
- * названия. Потерять слово дешевле, чем показать запись.
+ * Правило грубое: потерять слово дешевле, чем показать запись. Браузер цитирует
+ * данные в двойных кавычках («"Привет"… is not valid JSON»), приложение —
+ * названия в «ёлочках»: там остаётся только то, что именем человека или
+ * категории быть не может. В одиночных браузер называет код.
+ *
+ * Чего правило не видит: название без кавычек («Запись Обед с Аней не найдена»)
+ * и латинское слово с маленькой буквы в одиночных. Поэтому приложение в текст
+ * своих ошибок содержимого не вставляет (`02`, «Ошибки приложения»).
  */
 export function cleanMessage(message: string): string {
-  const clean = message
+  // Обрезанное слово — тоже прочь: по половине адреса почты её не узнать.
+  const text = message.length > CLEAN_MAX ? message.slice(0, CLEAN_MAX).replace(/\S*$/, '…') : message
+  const clean = text
     // JSON цитируется куском, с кавычками внутри: от первой до последней.
     .replace(/(?:\.{3})?"[\s\S]*"(?:\.{3})?(?= is not valid JSON)/g, '"…"')
+    // Сам JSON в тексте — ответ сервера, перечень проверок.
+    .replace(/[[{]\s*["[{](?:[\s\S]*[\]}]|[\s\S]*$)/, '{…}')
     // Что после «?» в адресе: `#/inbox?shared=…`, аргументы ошибки React.
     .replace(/([^\s?]*[/#][^\s?]*)\?\S*/g, '$1')
-    .replace(/\b(?:gh[a-z]_|github_pat_)\w+/g, '…')
-    .replace(/(github\.com\/(?:repos\/)?|\/repos\/)[\w.-]+\/[\w.-]+/gi, '$1…')
+    .replace(/#\/[^\s"'«»“”„‘’`)]*/g, cleanWhere)
+    // Ключи: GitHub, Claude, Google, бот Telegram, JWT; любое длинное слово с цифрами.
+    .replace(/\bdata:[\w/+.-]*;base64,\S*/g, 'data:…')
+    .replace(/\b(?:gh[a-z]_|github_pat_|AIza|eyJ)[\w.-]+|\bsk-[\w-]{12,}|(?:\bbot)?\d{6,}:[\w-]{5,}/g, '…')
+    .replace(/\b(Bearer\s+)\S+/gi, '$1…')
+    .replace(/((?:token|key|secret|password|пароль)=|(?:token|secret|password|пароль):\s*)[^\s&,;]+/gi, '$1…')
+    .replace(/[\w-]{24,}/g, (word) => (/\d/.test(word) ? '…' : word))
+    // Почта; и доступ прямо в адресе — `имя:пароль@сайт`.
+    .replace(/[^\s@]+@[^\s@]+/g, '…')
+    .replace(/(github(?:usercontent)?\.com\/(?:repos\/)?|\brepos\/)[\w.-]+\/[\w.-]+/gi, '$1…')
     .replace(/(репозитори[а-яё]*\s+)[\w.-]+\/[\w.-]+/gi, '$1…')
-    .replace(/(«)([^«»]*)(»)/g, (_, open, inside, close) => quoted(open, inside, close))
+    .replace(/(^|[\s([,:=«“„"'`])([A-Za-z0-9][\w.-]*)\/([\w.-]+)((?:\/[\w.-]*)*)/g, pair)
+    .replace(/«([^«»]*)»/g, (match, inside) => (SURE_NAME.test(inside) ? match : '«…»'))
     // Вложенные «…»: после первого прохода внешние кавычки остались с многоточием внутри.
     .replace(/«[^»]*«[^»]*»[^«]*»/g, '«…»')
-    .replace(/([“"])([^“”"]*)([”"])/g, (_, open, inside, close) => quoted(open, inside, close))
-    .replace(/`([^`]*)`/g, (_, inside) => quoted('`', inside, '`'))
-    // Одиночная кавычка — ещё и апостроф: «Can't find variable» не цитата.
-    .replace(/(^|[\s([,:=])'([^'\n]*)'(?![\w'])/g, (_, before, inside) => before + quoted("'", inside, "'"))
-    // Кавычка без пары — текст обрезан посреди цитаты.
     .replace(/«[^»]*$/, '«…')
+    .replace(/„[^„“”]*(?:[“”]|$)|“[^“”]*(?:”|$)/g, (match) => (match[0] === '„' ? '„…“' : '“…”'))
+    .replace(/(^|[\s([,:=])[‘’‚][^‘’\n]*(?:[‘’](?![\wа-яё])|$)/gi, '$1‘…’')
+    .replace(/(\bproperty )?"([^"]*)"/g, (match, property = '', inside) =>
+      (property === '' ? SURE_NAME : CODE_NAME).test(inside) ? match : `${property}"…"`,
+    )
+    .replace(/`([^`]*)`/g, (match, inside) => (CODE_NAME.test(inside) && !PROPER.test(inside) ? match : '`…`'))
+    .replace(SINGLE, single)
+    // Кавычка без пары — текст обрезан посреди цитаты.
+    .replace(/(^|[\s([,:=])'[^'\n]*$/, "$1'…")
+    .replace(PRICE, '…')
+    .replace(PRICE_AFTER, '$1…')
+    .replace(NUMBERS, number)
   // Нечётная кавычка — туда же.
   return clean.split('"').length % 2 === 0 ? clean.replace(/"[^"]*$/, '"…') : clean
 }
 
+/** Ошибка из журнала — без содержимого: её могла записать прежняя сборка. */
+export function cleaned(error: AppError): AppError {
+  return { ...error, message: cleanMessage(error.message), where: cleanWhere(error.where) }
+}
+
 /**
  * Экран без частей, где бывает содержимое: id записи, день, название. Остаются
- * слова адреса — `#/entries`, `#/cycle/…`. Запроса здесь уже нет.
+ * слова адреса — `#/entries`, `#/cycle/…`: строчными, с большой буквы — уже имя.
  */
 export function cleanWhere(where: string): string {
   return where
     .split('?', 1)[0]!
     .split('/')
-    .map((part) => (part === '' || part === '#' || /^[A-Za-z][A-Za-z-]{0,23}$/.test(part) ? part : '…'))
+    .map((part) => (part === '' || part === '#' || /^[a-z][a-z-]{0,23}$/.test(part) ? part : '…'))
     .join('/')
 }
 
@@ -157,7 +257,8 @@ const NOISE: readonly RegExp[] = [
   /^Script error\.?$/i,
   // Обрыв сети: Chrome, Firefox, Safari; предел ожидания; клиент GitHub ядра.
   /Failed to fetch|NetworkError when attempting|Load failed|network connection was lost|Internet connection appears/i,
-  /^(?:AbortError|TimeoutError)\b/,
+  // Отмена запроса. Отменённая запись в базу — не шум: у человека не сохранилось.
+  /^(?:AbortError|TimeoutError)\b(?![\s\S]*(?:transaction|database|IDB))/i,
   /Нет связи с GitHub|GitHub не отвечает/,
   // Проверка новой версии без сети.
   /ServiceWorker[\s\S]*(?:fetching the script|failed to fetch|load failed|network)/i,
@@ -218,9 +319,9 @@ export function deviceWord(userAgent: string): string {
  */
 export function sendable(stored: unknown, now: number): SentError[] {
   const clean = (Array.isArray(stored) ? stored.filter(isAppError) : [])
-    .filter(({ at }) => !(now - Date.parse(at) > ERROR_DAYS * DAY_MS))
+    .filter((error) => !isOld(error, now))
     .filter(({ message }) => !isNoise(message))
-    .map((error) => ({ ...error, message: cleanMessage(error.message), where: cleanWhere(error.where) }))
+    .map(cleaned)
   return mergeErrors([], clean).map((error) => ({
     at: error.at,
     message: error.message,
@@ -250,8 +351,8 @@ export function sentNow(errors: readonly AppError[], now: number): Sent {
  * подросший счёт прежних — раз в день. Поэтому ошибка в цикле не превращается
  * в поток коммитов.
  */
-export function worthCommit(sent: Sent | undefined, errors: readonly AppError[], now: number): boolean {
-  if (sent === undefined) return errors.length > 0
+export function worthCommit(sent: Sent | null | undefined, errors: readonly AppError[], now: number): boolean {
+  if (typeof sent?.at !== 'number') return errors.length > 0
   const pause = sentNow(errors, now).kinds === sent.kinds ? DAY_MS : HOUR_MS
   // Часы перевели — отправленное может оказаться «в будущем»: ждать его незачем.
   return !(Math.abs(now - sent.at) < pause)
@@ -312,11 +413,15 @@ export type FamilyError = {
   marks: string[]
 }
 
-/** Файлы устройств одного приложения → ошибки, поздние первыми. `id` — путь файла. */
-export function gatherErrors(files: readonly { id: string; file: DeviceErrors }[]): FamilyError[] {
+/**
+ * Файлы устройств одного приложения → ошибки, поздние первыми. `id` — путь файла.
+ * Давние пропускаются и здесь: файл базы, которую стёрли, хозяин уже не опустошит.
+ */
+export function gatherErrors(files: readonly { id: string; file: DeviceErrors }[], now: number): FamilyError[] {
   const kinds = new Map<string, FamilyError>()
   for (const { id, file } of [...files].sort((a, b) => (a.id < b.id ? -1 : 1))) {
     for (const error of file.errors) {
+      if (isOld(error, now)) continue
       const kind = kindOf(error)
       const mark = JSON.stringify([id, kind, error.count, error.at])
       const quiet = error.built !== '' && file.built > error.built

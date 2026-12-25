@@ -233,6 +233,9 @@ export const QUIET_MS = 5000
  */
 const MIN_GAP_MS = 60_000
 
+/** Сервер отказал самим ошибкам приложения — столько их одних не слать (Я-65). */
+const ERRORS_REFUSED_MS = 60 * 60_000
+
 // ─── Синхронизация приложения ──────────────────────────────────────────────
 
 /**
@@ -255,6 +258,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
 
   /** Переезд — один на экземпляр, то есть на запуск приложения. Провалился — повторится. */
   let moved: Promise<void> | null = null
+
+  /** Когда сервер последний раз отказал коммиту с одними ошибками. */
+  let errorsRefused = 0
 
   /**
    * Давние токен, срок и имя из `settings` — в общую базу (Я-35, Я-41):
@@ -447,8 +453,10 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       await api.moveBranch(commit, { create: false })
     } catch (error) {
       // Не уехали одни ошибки — записи все на месте, красной точки это не стоит (Я-65).
-      if (own === 0) return settled()
-      throw error
+      if (own > 0) throw error
+      // Токен не пускает: каждым проходом не проситься. Гонка и сеть — другое дело.
+      if (error instanceof GitHubError && [401, 403, 404].includes(error.status)) errorsRefused = Date.now()
+      return settled()
     }
 
     await ports.remember({ ...tree, ...upload.shas, ...(errors ? { [errors.part.file.path]: errors.sha } : {}) }, commit)
@@ -470,6 +478,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     riding: boolean,
   ): Promise<{ part: ErrorsPart; sha: string } | null> {
     try {
+      if (!riding && Math.abs(Date.now() - errorsRefused) < ERRORS_REFUSED_MS) return null
       const part = (await ports.errors?.()) ?? null
       if (!part) return null
       const lying = tree[part.file.path]

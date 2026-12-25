@@ -50,6 +50,7 @@ const seen = () =>
       .paths()
       .filter(isErrorsPath)
       .map((id) => ({ id, file: parseErrors(server.file(id))! })),
+    Date.now(),
   )
 
 const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
@@ -260,6 +261,41 @@ describe('ошибки обмену не мешают', () => {
     expect(phone.sync.getStatus()).toMatchObject({ state: 'idle', error: '' })
 
     vi.stubGlobal('fetch', server.fetch)
+    later(HOUR)
+    await phone.sync.syncNow()
+    expect(seen()).toHaveLength(1)
+  })
+
+  it('токен только на чтение — обречённая отправка раз в час, а не каждым проходом', async () => {
+    const phone = await device()
+    await phone.sync.syncNow()
+    await phone.fail('сломалось')
+    let posts = 0
+    vi.stubGlobal('fetch', (async (url: string, init: RequestInit = {}) => {
+      if ((init.method ?? 'GET') === 'GET') return server.fetch(url, init)
+      posts += 1
+      return new Response('{}', { status: 403 })
+    }) as typeof fetch)
+    for (let turn = 0; turn < 30; turn += 1) {
+      await phone.sync.syncNow()
+      later(MINUTE)
+    }
+    expect(posts).toBe(1)
+    later(HOUR)
+    await phone.sync.syncNow()
+    expect(posts).toBe(2)
+  })
+
+  it('отказ не держит ошибки, когда едут записи', async () => {
+    const phone = await device()
+    await phone.sync.syncNow()
+    await phone.fail('сломалось')
+    const refuse = (async (url: string, init: RequestInit = {}) =>
+      init.method === 'POST' ? new Response('{}', { status: 403 }) : server.fetch(url, init)) as typeof fetch
+    vi.stubGlobal('fetch', refuse)
+    await phone.sync.syncNow()
+    vi.stubGlobal('fetch', server.fetch)
+    await phone.db.put('shelves', book('обед'))
     await phone.sync.syncNow()
     expect(seen()).toHaveLength(1)
   })

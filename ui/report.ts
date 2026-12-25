@@ -13,7 +13,7 @@
  */
 
 import type { KeyValue } from '../core/db.ts'
-import { cleanMessage, cleanWhere, ERROR_KEYS, ERROR_LOG_SIZE, isNoise, mergeErrors } from '../core/errors.ts'
+import { cleaned, ERROR_KEYS, ERROR_LOG_SIZE, isNoise, mergeErrors, settleClock } from '../core/errors.ts'
 import type { AppError } from '../core/errors.ts'
 import type { SyncState } from '../core/sync.ts'
 
@@ -140,6 +140,9 @@ let journal: KeyValue | null = null
 /** Ещё не записанное, новое первым: копится, пока база занята или не открылась. */
 let unsaved: AppError[] = []
 
+/** Сверен ли журнал с часами: раз за запуск, вместе с первой записью. */
+let settled = false
+
 /** Идущая запись — одна: две ошибки разом не должны затереть друг друга. */
 let saving: Promise<void> | null = null
 
@@ -174,25 +177,28 @@ export function occurredAt(now: string, built: string): string {
 function record(message: string, source: string): void {
   if (isNoise(message, source)) return
   const built = buildTime()
-  const error: AppError = {
+  const error = cleaned({
     at: occurredAt(new Date().toISOString(), built),
-    // Сначала вымарать, потом резать: у обрезанной цитаты нет второй кавычки.
-    message: shortMessage(cleanMessage(message)),
-    where: cleanWhere(screenPath(location.hash)),
+    message,
+    where: screenPath(location.hash),
     ...(built === '' ? {} : { built }),
-  }
-  unsaved = mergeErrors(unsaved, [error])
+  })
+  // Сначала вымарать, потом резать: у обрезанной цитаты нет второй кавычки.
+  unsaved = mergeErrors(unsaved, [{ ...error, message: shortMessage(error.message) }])
   void save()
 }
 
 /** Дописывает накопленное в журнал. Ошибка в цикле — одна запись в базу за раз, а не тысяча. */
 function save(): Promise<void> {
   saving ??= (async () => {
-    while (journal && unsaved.length > 0) {
+    while (journal && (unsaved.length > 0 || !settled)) {
       const batch = unsaved
       unsaved = []
       try {
-        await journal.set(ERROR_KEYS.log, mergeErrors(await journal.get<unknown>(ERROR_KEYS.log), batch))
+        const stored = await journal.get<unknown>(ERROR_KEYS.log)
+        const moved = settled ? null : settleClock(stored, Date.now(), buildTime())
+        if (moved || batch.length > 0) await journal.set(ERROR_KEYS.log, mergeErrors(moved ?? stored, batch))
+        settled = true
       } catch {
         // Журнал — не повод падать. И не повод писать в журнал. База занята или
         // не открылась — помеха чаще уходит сама.
@@ -204,8 +210,10 @@ function save(): Promise<void> {
         return
       }
     }
-  })().finally(() => {
+  })().then(() => {
     saving = null
+    // Ошибка между концом записи и этим местом: её `save` получил уже законченную запись.
+    return journal && unsaved.length > 0 && again === null ? save() : undefined
   })
   return saving
 }
@@ -235,6 +243,7 @@ export function listenErrors(settings: KeyValue): void {
     record(describe(event.reason), stackOf(event.reason))
   })
   void rememberBuild(settings)
+  void save()
 }
 
 /** Какая сборка стоит здесь: по ней видно, повторялась ли ошибка на новой (Я-65). */
@@ -250,7 +259,8 @@ async function rememberBuild(settings: KeyValue): Promise<void> {
 
 export async function readErrors(settings: KeyValue): Promise<AppError[]> {
   await save()
-  return mergeErrors(await settings.get<unknown>(ERROR_KEYS.log), [])
+  // Отчёт уходит в публичный issue, а журнал могла записать прежняя сборка — ещё без вымарывания.
+  return mergeErrors([], mergeErrors(await settings.get<unknown>(ERROR_KEYS.log), []).map(cleaned))
 }
 
 export async function clearErrors(settings: KeyValue): Promise<void> {
