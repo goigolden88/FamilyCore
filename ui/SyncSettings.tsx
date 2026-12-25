@@ -6,15 +6,18 @@
  * заполнив, получает прежнюю работу — данные в браузере и никакой сети.
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { days, daysBetween, formatDate, isDateStr, timeSpan, today } from '../core/dates.ts'
+import { parseRepo } from '../core/github.ts'
 import { checkAccess, RETRY_MS } from '../core/sync.ts'
 import { expiryDay, WARN_DAYS } from '../core/token.ts'
 import type { SyncConfig, SyncStatus } from '../core/sync.ts'
 import { accessWords } from './access.ts'
 import { syncOf, useCore } from './core.tsx'
+import { createDraft, wrongToken, type Draft, type DraftDeps } from './draft.ts'
 import { Fold } from './Fold.tsx'
 import { useSyncStatus } from './useSync.ts'
+import { useUnsaved } from './useUnsaved.ts'
 
 /** Порог предупреждения — `core/token.ts` (Я-39); здесь — для справок приложений. */
 export { WARN_DAYS }
@@ -54,6 +57,47 @@ function tokenAlarm(config: SyncConfig | null): string | null {
   return left <= WARN_DAYS ? `токен истекает через ${days(left)}` : null
 }
 
+/** Почему имя репозитория записать нельзя; пустое — можно: так его убирают. */
+function wrongRepo(text: string): string {
+  if (text === '') return ''
+  try {
+    parseRepo(text)
+    return ''
+  } catch (failure) {
+    return `${describe(failure)}. Имя не записано.`
+  }
+}
+
+/** Поле, которое пишется целиком (Я-67): набранное живёт отдельно от записанного. */
+function useDraft(deps: Omit<DraftDeps, 'changed'>): Draft {
+  const latest = useRef(deps)
+  latest.current = deps
+  const [, redraw] = useReducer((count: number) => count + 1, 0)
+  const [draft] = useState(() =>
+    createDraft({
+      saved: () => latest.current.saved(),
+      wrong: (text) => latest.current.wrong(text),
+      save: (text) => latest.current.save(text),
+      emptyIsNothing: deps.emptyIsNothing,
+      changed: redraw,
+    }),
+  )
+  return draft
+}
+
+/** Дописал — это ушёл с поля или нажал Enter. */
+function whenDone(commit: () => void) {
+  return {
+    onBlur(event: FocusEvent<HTMLInputElement>) {
+      // Ушли не с поля, а из окна — скопировать остаток: набранное ждёт.
+      if (document.activeElement !== event.currentTarget) commit()
+    },
+    onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+      if (event.key === 'Enter') commit()
+    },
+  }
+}
+
 export function SyncSettings({ onChanged }: { onChanged: () => Promise<void> }) {
   // В демо синхронизации нет (Я-44): `sync` не создан, блок скрыт — о демо
   // говорят полоса и «Демо-данные».
@@ -62,7 +106,7 @@ export function SyncSettings({ onChanged }: { onChanged: () => Promise<void> }) 
 }
 
 function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { readConfig, saveConfig, syncNow, getStatus } = syncOf(useCore())
+  const { readConfig, saveConfig, forgetToken, syncNow, getStatus, refreshStatus } = syncOf(useCore())
   const status = useSyncStatus()
   const [config, setConfig] = useState<SyncConfig | null>(null)
   const [busy, setBusy] = useState(false)
@@ -78,31 +122,98 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
   /**
    * Очередь записей настроек.
    *
-   * Настройка сохраняется по ходу набора, а кнопку жмут сразу после вставки
-   * токена — иногда тем же движением пальца. Без очереди обработчик кнопки
-   * успевает прочитать настройки раньше, чем запись доехала до базы, и
-   * синхронизация видит «токена нет». Проверено на телефоне: ровно так
-   * первый запуск и провалился.
+   * Поле пишется, когда с него уходят, а кнопку жмут тем же движением пальца.
+   * Без очереди обработчик кнопки успевает прочитать настройки раньше, чем
+   * запись доехала до базы, и синхронизация видит «токена нет». Проверено
+   * на телефоне: ровно так первый запуск и провалился.
    */
   const writes = useRef<Promise<void>>(Promise.resolve())
 
-  const patch = useCallback((change: Partial<SyncConfig>): Promise<void> => {
-    writes.current = writes.current
-      // Одна неудавшаяся запись не запирает очередь для следующих.
-      .catch(() => {})
-      .then(() => saveConfig(change))
-      .then(() => readConfig())
-      .then((saved) => {
-        setConfig(saved)
-      })
-    return writes.current
+  /** `change` — что записалось: им показываем, если перечитать не вышло. Сбой записи — тому, кто звал. */
+  const enqueue = useCallback((write: () => Promise<void>, change: Partial<SyncConfig>): Promise<void> => {
+    const done = writes.current.then(write).then(async () => {
+      const saved = await readConfig().catch(() => null)
+      setConfig((shown) => saved ?? (shown && { ...shown, ...change }))
+    })
+    // Одна неудавшаяся запись не запирает очередь для следующих.
+    writes.current = done.catch(() => {})
+    return done
   }, [])
 
-  /** Настройки, какими они лежат в базе после всех начатых записей. */
-  const settled = useCallback(async () => {
+  const patch = useCallback((change: Partial<SyncConfig>) => enqueue(() => saveConfig(change), change), [])
+
+  const failed = (failure: unknown) => setError(`Не записано: ${describe(failure)}`)
+
+  /** Галочка и срок пишутся сразу; не вышло — сказать, а не промолчать. */
+  function patchNow(change: Partial<SyncConfig>) {
+    setError('')
+    void patch(change).catch(failed)
+  }
+
+  const repo = useDraft({
+    saved: () => config?.repo ?? '',
+    wrong: wrongRepo,
+    save: (text) => patch({ repo: text }),
+    emptyIsNothing: false,
+  })
+  const branch = useDraft({
+    saved: () => config?.branch ?? '',
+    wrong: () => '',
+    save: (text) => patch({ branch: text }),
+    emptyIsNothing: false,
+  })
+  const token = useDraft({
+    saved: () => config?.token ?? '',
+    wrong: (text) => wrongToken(text, config?.token ?? ''),
+    save: (text) =>
+      enqueue(
+        async () => {
+          // Токен общий: его могли вписать рядом, пока этот экран открыт.
+          const why = wrongToken(text, (await readConfig()).token)
+          if (why) throw new Error(why)
+          await saveConfig({ token: text })
+        },
+        { token: text, tokenExpires: null },
+      ),
+    emptyIsNothing: true,
+  })
+  /** Вписывают новый поверх прежнего. */
+  const [replacing, setReplacing] = useState(false)
+
+  useUnsaved(config?.enabled === true && (repo.dirty() || branch.dirty() || token.dirty()))
+
+  async function commitToken(): Promise<boolean> {
+    const done = await token.commit()
+    if (done) setReplacing(false)
+    return done
+  }
+
+  /**
+   * Настройки, какими они лежат в базе, — вместе с набранным: на iPhone нажатие
+   * на кнопку с поля не уводит. Не записалось — null: идти со старыми значило бы
+   * сделать не то, что человек видит в полях.
+   */
+  async function settled(): Promise<SyncConfig | null> {
+    const done = await Promise.all([repo.commit(), branch.commit(), commitToken()])
     await writes.current
-    return readConfig()
-  }, [])
+    return done.every(Boolean) ? readConfig() : null
+  }
+
+  async function forget() {
+    const sure = window.confirm(
+      'Забыть токен? Синхронизация остановится во всех приложениях семьи на этом ' +
+        'устройстве, пока токен не вставят снова.',
+    )
+    if (!sure) return
+    setNote('')
+    setError('')
+    try {
+      await enqueue(forgetToken, { token: '', tokenExpires: null })
+      await refreshStatus()
+    } catch (failure) {
+      setError(`Токен не забыт: ${describe(failure)}`)
+    }
+  }
 
   if (!config) {
     return (
@@ -118,8 +229,12 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
     setError('')
     try {
       const fresh = await settled()
+      if (!fresh) return
       const access = await checkAccess(fresh)
-      if (access.tokenExpiry) await patch({ tokenExpires: access.tokenExpiry })
+      // Пока ждали ответа, токен могли сменить или забыть — срок уже не его.
+      if (access.tokenExpiry && (await readConfig()).token === fresh.token) {
+        await patch({ tokenExpires: access.tokenExpiry })
+      }
 
       // Права токена GitHub не сообщает — «можно писать» не обещается (Я-28).
       const words = accessWords(access, fresh.branch)
@@ -138,6 +253,7 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
     setError('')
     try {
       const fresh = await settled()
+      if (!fresh) return
       const result = await syncNow()
       await onChanged()
       // Пустой ответ означает три разные вещи, и путать их нельзя: проход
@@ -154,6 +270,8 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
         if (result.pushed > 0) parts.push(`отправлено файлов ${result.pushed}`)
         setNote(parts.join(', '))
       }
+    } catch (failure) {
+      setError(describe(failure))
     } finally {
       setBusy(false)
     }
@@ -167,7 +285,7 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
         <input
           type="checkbox"
           checked={config.enabled}
-          onChange={(event) => void patch({ enabled: event.target.checked })}
+          onChange={(event) => patchNow({ enabled: event.target.checked })}
         />
         <span>Синхронизировать через приватный репозиторий</span>
       </label>
@@ -183,9 +301,11 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
               autoCorrect="off"
               spellCheck={false}
               placeholder="владелец/репозиторий"
-              defaultValue={config.repo}
-              onChange={(event) => void patch({ repo: event.target.value })}
+              value={repo.text()}
+              onChange={(event) => repo.type(event.target.value)}
+              {...whenDone(() => void repo.commit())}
             />
+            {repo.error() && <span className="error">{repo.error()}</span>}
           </label>
 
           <label className="field">
@@ -195,12 +315,21 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
               autoCapitalize="off"
               spellCheck={false}
               placeholder="main"
-              defaultValue={config.branch}
-              onChange={(event) => void patch({ branch: event.target.value })}
+              value={branch.text()}
+              onChange={(event) => branch.type(event.target.value)}
+              {...whenDone(() => void branch.commit())}
             />
+            {branch.error() && <span className="error">{branch.error()}</span>}
           </label>
 
-          <TokenField config={config} onSave={(token) => patch({ token })} />
+          <TokenField
+            stored={config.token !== ''}
+            editing={replacing || config.token === ''}
+            draft={token}
+            onReplace={() => setReplacing(true)}
+            onForget={() => void forget()}
+            onDone={() => void commitToken()}
+          />
 
           <div className="row row--wrap">
             <button type="button" className="btn" onClick={() => void check()} disabled={busy}>
@@ -221,7 +350,7 @@ function SyncForm({ onChanged }: { onChanged: () => Promise<void> }) {
       {note && <p className="muted">{note}</p>}
       {error && <p className="error">{error}</p>}
 
-      {config.enabled && <TokenExpiry config={config} onSave={(day) => patch({ tokenExpires: day })} />}
+      {config.enabled && <TokenExpiry config={config} onSave={(day) => patchNow({ tokenExpires: day })} />}
 
       <p className="muted">
         {config.enabled
@@ -279,41 +408,39 @@ const SHARED = 'Один для всех приложений семьи на э
  * Токен вводится один раз и дальше не показывается.
  *
  * Показывать его нечем помочь: проверить глазами длинную строку всё равно
- * нельзя, а на чужом экране она лишняя. Заменить — вставить новый.
+ * нельзя, а на чужом экране она лишняя. Заменить — вставить новый; прежний
+ * действует, пока новый не записан целиком (Я-67). «Сохранён» — только когда
+ * запись прошла.
  *
  * Токен лежит в общей базе семьи (Я-35): вписанный здесь, он появляется
  * в остальных приложениях, забытый — пропадает из всех. Поэтому «Забыть»
  * спрашивает (Я-41): случайное нажатие стоит токена везде.
  */
 function TokenField({
-  config,
-  onSave,
+  stored,
+  editing,
+  draft,
+  onReplace,
+  onForget,
+  onDone,
 }: {
-  config: SyncConfig
-  onSave: (token: string) => Promise<void>
+  stored: boolean
+  editing: boolean
+  draft: Draft
+  onReplace: () => void
+  onForget: () => void
+  onDone: () => void
 }) {
-  const { forgetToken } = syncOf(useCore())
-  const [editing, setEditing] = useState(config.token === '')
-  const [value, setValue] = useState('')
-
-  function forget() {
-    const sure = window.confirm(
-      'Забыть токен? Синхронизация остановится во всех приложениях семьи на этом ' +
-        'устройстве, пока токен не вставят снова.',
-    )
-    if (sure) void forgetToken().then(() => setEditing(true))
-  }
-
   if (!editing) {
     return (
       <div className="field">
         Токен доступа
         <div className="row row--wrap">
           <span className="muted">Сохранён</span>
-          <button type="button" className="btn" onClick={() => setEditing(true)}>
+          <button type="button" className="btn" onClick={onReplace}>
             Заменить
           </button>
-          <button type="button" className="btn btn--danger" onClick={forget}>
+          <button type="button" className="btn btn--danger" onClick={onForget}>
             Забыть
           </button>
         </div>
@@ -331,19 +458,12 @@ function TokenField({
         autoCorrect="off"
         spellCheck={false}
         placeholder="github_pat_…"
-        value={value}
-        onChange={(event) => {
-          setValue(event.target.value)
-          // Сохраняем сразу, а не по потере фокуса: кнопку жмут тем же
-          // движением, каким вставляют токен, и фокус уйти не успевает.
-          if (event.target.value) void onSave(event.target.value)
-        }}
-        onBlur={() => {
-          if (!value) return
-          setValue('')
-          setEditing(false)
-        }}
+        value={draft.typed()}
+        onChange={(event) => draft.type(event.target.value)}
+        {...whenDone(onDone)}
       />
+      {draft.error() && <span className="error">{draft.error()}</span>}
+      {stored && !draft.error() && <span className="muted">Прежний действует, пока новый не вставлен целиком.</span>}
     </label>
   )
 }
@@ -362,7 +482,7 @@ function TokenExpiry({
   onSave,
 }: {
   config: SyncConfig
-  onSave: (day: string) => Promise<void>
+  onSave: (day: string) => void
 }) {
   const day = expiryDay(config.tokenExpires)
 
@@ -375,7 +495,8 @@ function TokenExpiry({
         <input
           type="date"
           onChange={(event) => {
-            if (isDateStr(event.target.value)) void onSave(event.target.value)
+            // Год с клавиатуры набирается по цифре: 0002, 0020, 0202 — ещё не день.
+            if (isDateStr(event.target.value) && event.target.value >= '2000') onSave(event.target.value)
           }}
         />
       </label>
