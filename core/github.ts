@@ -111,19 +111,22 @@ export class GitHubError extends Error {
   readonly conflict: boolean
   /** Токен не принят. Самая вероятная причина — вышел срок, выбранный при выпуске. */
   readonly badToken: boolean
-  /** Вышел предел запроса. Сеть при этом есть, и её возвращения ждать нечего — повторить самим. */
-  readonly slow: boolean
+  /**
+   * Помеха не в нас и проходит сама: нет связи, вышел предел запроса, сбой или
+   * лимит на стороне GitHub. Повторить самим (Я-66).
+   */
+  readonly temporary: boolean
 
   constructor(
     message: string,
-    options: { status?: number; conflict?: boolean; badToken?: boolean; slow?: boolean } = {},
+    options: { status?: number; conflict?: boolean; badToken?: boolean; temporary?: boolean } = {},
   ) {
     super(message)
     this.name = 'GitHubError'
     this.status = options.status ?? 0
     this.conflict = options.conflict ?? false
     this.badToken = options.badToken ?? false
-    this.slow = options.slow ?? false
+    this.temporary = options.temporary ?? false
   }
 }
 
@@ -223,9 +226,9 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
     if (response.status === 204) return undefined as T
     try {
       return (await response.json()) as T
-    } catch (error) {
-      if (signal?.aborted) throw lost(signal)
-      throw error
+    } catch {
+      // Ответ оборвался на полпути: GitHub не-JSON с кодом успеха не присылает.
+      throw lost(signal)
     }
   }
 
@@ -236,7 +239,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
       slow
         ? 'GitHub не отвечает: связь слишком медленная. Отправка отложена'
         : 'Нет связи с GitHub. Отправка отложена до сети',
-      { slow },
+      { temporary: true },
     )
   }
 
@@ -262,14 +265,20 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
         { status, badToken: true },
       )
     }
-    if (status === 403) {
-      const limited = response.headers.get('x-ratelimit-remaining') === '0'
+    if (status === 403 || status === 429) {
+      // Лимитов два: часовой — нулевым остатком, на частоту — словами и `Retry-After`.
+      // Принять второй за нехватку прав — послать человека перевыпускать живой токен.
+      const limited =
+        status === 429 ||
+        response.headers.get('x-ratelimit-remaining') === '0' ||
+        response.headers.has('retry-after') ||
+        /rate limit/i.test(detail)
       return new GitHubError(
         limited
           ? 'GitHub временно отказывает: исчерпан лимит запросов. Попробую позже'
           : 'Токену не хватает прав. Нужен доступ «Contents: Read and write» ' +
             'к этому репозиторию.',
-        { status, badToken: !limited },
+        { status, badToken: !limited, temporary: limited },
       )
     }
     if (status === 404) {
@@ -294,7 +303,7 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
     }
     return new GitHubError(
       `GitHub ответил ${status}${detail ? `: ${detail}` : ''}`,
-      { status },
+      { status, temporary: status >= 500 || status === 408 },
     )
   }
 

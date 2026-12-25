@@ -202,7 +202,7 @@ export type SyncStatus = {
 /** Через сколько повторить проход, проигравший гонку до конца (Р-62 «Дневников»). Есть в справке. */
 export const RETRY_MS = 60_000
 
-/** Реже повторять не вышедший вовремя проход незачем: пауза растёт до этого (Я-56). */
+/** Реже повторять не вышедший проход незачем: пауза растёт до этого (Я-56, Я-66). */
 const SLOW_RETRY_MS = 30 * 60_000
 
 // ─── Когда запускать ───────────────────────────────────────────────────────
@@ -619,6 +619,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       .catch(baseFailed)
       .finally(() => {
         running = null
+        // Таймер правки, легшей посреди прохода, мог сработать, пока он шёл, —
+        // и сгореть. Пауза прежняя: голова ветки у GitHub обновляется не мгновенно.
+        if (edited) soonest(QUIET_MS)
       })
 
     return running
@@ -632,17 +635,26 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   function baseFailed(error: unknown): null {
     const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
     publish({ state: 'error', error: text, badToken: false, deferred: false })
-    later(RETRY_MS)
+    retry()
     // В журнал — один раз, а не каждым повтором.
     if (text !== lastBaseError) reportError(error)
     lastBaseError = text
     return null
   }
 
+  /** Пройдёт ли помеха сама: связь, сбой GitHub, занятая база. Токен, права и версия схемы — нет. */
+  function temporary(error: unknown): boolean {
+    if (error instanceof GitHubError) return error.temporary || error.conflict
+    return error instanceof DOMException
+  }
+
   async function passNow(): Promise<SyncResult | null> {
+    // Раньше чтения очереди: правка, легшая после, — уже не наша.
+    edited = false
     const current = await readConfig()
     lastBaseError = null
     if (!configured(current)) {
+      succeeded()
       await refreshStatus()
       await shareOffline()
       return null
@@ -664,9 +676,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       // браузеру его читать не разрешили; тогда дата остаётся той, что
       // вписана руками в настройках. Тот же — не переписываем общую базу.
       const expiry = api.tokenExpiry()
-      if (expiry && expiry !== current.tokenExpires) await saveConfig({ tokenExpires: expiry })
+      if (expiry && expiry !== current.tokenExpires) await family.setExpires(expiry, current.token)
 
-      slowRuns = 0
+      succeeded()
       publish({ state: 'idle', error: '', badToken: false, deferred: false })
       await refreshStatus()
       return result
@@ -676,10 +688,11 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       // красную точку (Р-62 «Дневников»). Второй раз подряд — уже повод показать:
       // вечные молчаливые повторы спрятали бы настоящую поломку.
       const race = error instanceof GitHubError && error.conflict
-      if (race && !status.deferred) {
+      if (race && !status.deferred && fails === 0) {
         publish({ state: 'idle', error: '', badToken: false, deferred: true })
+        fails = 1
+        soonest(RETRY_MS)
         await refreshStatus()
-        later(RETRY_MS)
         return null
       }
 
@@ -690,13 +703,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         badToken: error instanceof GitHubError && error.badToken,
         deferred: false,
       })
-      // Повтор начинает с нуля и тратит трафик — каждый следующий вдвое позже.
-      // Правка, сделанная за время прохода, своего запуска уже ждёт — его не отодвигаем.
-      if (error instanceof GitHubError && error.slow) {
-        const pause = Math.min(RETRY_MS * 2 ** slowRuns, SLOW_RETRY_MS)
-        if (!timer || due > Date.now() + pause) later(pause)
-        slowRuns += 1
-      }
+      if (temporary(error)) retry()
       await refreshStatus()
       await shareOffline()
       return null
@@ -709,8 +716,12 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   /** Когда сработает `timer`. */
   let due = 0
   let lastAuto = 0
-  /** Сколько проходов подряд не уложились в предел запроса. */
-  let slowRuns = 0
+  /** Сколько повторов назначено подряд: от этого растёт пауза. */
+  let fails = 0
+  /** Сеть только что вернулась: первый отказ — скорее всего, от прежней или ещё не ожившей. */
+  let networkBack = false
+  /** Правка легла после начала последнего прохода: он её мог и не взять. */
+  let edited = false
 
   function later(delay: number): void {
     if (timer) clearTimeout(timer)
@@ -720,6 +731,32 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
       lastAuto = Date.now()
       void syncNow()
     }, delay)
+  }
+
+  /** То же, но уже назначенное раньше — своей правки, например, — не отодвигает. */
+  function soonest(delay: number): boolean {
+    const now = Date.now()
+    // Просроченный таймер — устройство спало: сколько ему осталось, неизвестно.
+    if (timer && due >= now && due <= now + delay) return false
+    later(delay)
+    return true
+  }
+
+  /**
+   * Повторить самим (Я-66). Каждый следующий — вдвое позже, до получаса: повтор
+   * начинает с нуля и тратит трафик. Конца у повторов нет: последний оставил бы
+   * записи ждать случая, а «отложено» человек читает как «уйдёт само».
+   */
+  function retry(): void {
+    if (networkBack) {
+      networkBack = false
+      soonest(QUIET_MS)
+    } else if (soonest(Math.min(RETRY_MS * 2 ** fails, SLOW_RETRY_MS))) fails += 1
+  }
+
+  function succeeded(): void {
+    fails = 0
+    networkBack = false
   }
 
   /**
@@ -733,20 +770,56 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   function startAutoSync(): () => void {
     const unsubscribe = db.onChange((event) => {
       // Пришедшее с сервера отправлять обратно незачем — оно там и есть.
-      if (event.origin === 'remote') return
+      // Записанное соседним окном отправит оно само (Я-66).
+      if (event.origin === 'remote') return lookAfter()
+      edited = true
       later(QUIET_MS)
     })
 
+    /**
+     * Соседнее окно могли закрыть раньше, чем оно отправило записанное.
+     * Минута прошла, а очередь — она общая — не пуста: отправляем мы. Пуста —
+     * в сеть не ходим.
+     */
+    let left: ReturnType<typeof setTimeout> | null = null
+    function lookAfter(): void {
+      if (left) clearTimeout(left)
+      left = setTimeout(() => {
+        left = null
+        db.listDirty().then(
+          (refs) => {
+            if (refs.length > 0 && !timer && !running) later(0)
+          },
+          () => undefined,
+        )
+      }, RETRY_MS)
+    }
+
     function wake(): void {
-      if (Date.now() - lastAuto < MIN_GAP_MS) return
-      later(0)
+      const wait = lastAuto + MIN_GAP_MS - Date.now()
+      // Больше минуты — часы устройства перевели назад.
+      if (wait <= 0 || wait > MIN_GAP_MS) later(0)
+      // Прошлый раз не вышло, а повтор мог уйти на полчаса: человек здесь — раньше.
+      else if (status.state === 'error') soonest(wait)
+    }
+
+    /**
+     * Сеть вернулась. Минута между проходами — для удачных: неудачный ждал
+     * ровно этого (Я-66). Рвущаяся связь сообщает о себе часто, поэтому
+     * не чаще, чем правки.
+     */
+    function online(): void {
+      networkBack = true
+      fails = 0
+      if (status.state === 'error') later(Math.min(QUIET_MS, Math.max(0, lastAuto + QUIET_MS - Date.now())))
+      else wake()
     }
 
     function onVisible(): void {
       if (document.visibilityState === 'visible') wake()
     }
 
-    window.addEventListener('online', wake)
+    window.addEventListener('online', online)
     document.addEventListener('visibilitychange', onVisible)
 
     // Старт приложения: на другом устройстве могло накопиться за ночь.
@@ -754,10 +827,12 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
 
     return () => {
       unsubscribe()
-      window.removeEventListener('online', wake)
+      window.removeEventListener('online', online)
       document.removeEventListener('visibilitychange', onVisible)
+      if (left) clearTimeout(left)
       if (timer) clearTimeout(timer)
       timer = null
+      edited = false
     }
   }
 
