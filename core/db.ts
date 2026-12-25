@@ -29,6 +29,8 @@
 
 import { nowIso, stampAfter, today } from './dates.ts'
 import { demoDbName, isDemo } from './demo.ts'
+import { applyEdit, sameValue } from './edited.ts'
+import type { Edited, EditOptions } from './edited.ts'
 import { ulid } from './id.ts'
 import { sortKeys } from './layout.ts'
 import { checkConfig } from './model.ts'
@@ -875,24 +877,23 @@ export function createDb<R extends StoreMap>(
   // ─── Запись ──────────────────────────────────────────────────────────────
 
   /**
-   * Общий путь записи. Разница между происхождениями — во флагах, и держать
-   * её в одном месте надёжнее, чем в трёх похожих функциях.
+   * Одна транзакция «прочитать — решить — записать» на всех, кто пишет записи.
+   * Разница между происхождениями — во флагах, и держать её в одном месте
+   * надёжнее, чем в трёх похожих функциях.
    *
-   * То, что уже лежит в базе, читается **той же транзакцией**, что и пишет:
-   * правке оно нужно для времени (`stampAfter`), слиянию (`wins`) — чтобы
-   * решить, чья версия останется. Между чтением и записью двумя транзакциями
-   * успевала проскочить правка человека — и терялась.
+   * То, что уже лежит в базе, `work` читает **той же транзакцией**: правке оно
+   * нужно для времени (`stampAfter`) и чтобы не стереть чужое (Я-68), слиянию —
+   * чтобы решить, чья версия останется. Между чтением и записью двумя
+   * транзакциями успевала проскочить правка человека — и терялась.
    *
-   * Возвращает записанное; пачка пишется целиком или никак.
+   * Ждать внутри `work` можно только запросы к `target`: на любом другом
+   * ожидании транзакция закроется. Пишется всё или ничего.
    */
-  async function write<S extends S_>(
+  async function transact<S extends S_, T>(
     store: S,
-    records: readonly R[S][],
     origin: Origin,
-    wins?: (incoming: R[S], current: R[S]) => boolean,
-  ): Promise<R[S][]> {
-    if (records.length === 0) return []
-
+    work: (target: IDBObjectStore, save: (record: R[S], was: R[S] | undefined) => R[S]) => Promise<T>,
+  ): Promise<T> {
     const touch = origin === 'local'
     const markDirty = origin !== 'remote'
     // Одно на пачку: записи, внесённые разом, и правлены в одно время.
@@ -907,26 +908,16 @@ export function createDb<R extends StoreMap>(
     const target = tx.objectStore(store)
     const dirty = markDirty ? tx.objectStore('dirty') : null
 
-    const saved: R[S][] = []
+    let count = 0
+    let result: T
     try {
-      /** Лежащие версии по id. Обновляются по ходу: запись бывает в пачке дважды. */
-      const lying = new Map<string, R[S]>()
-      if (touch || wins) {
-        const present = await Promise.all(
-          records.map((record) => req<R[S] | undefined>(target.get(record.id))),
-        )
-        for (const record of present) if (record) lying.set(record.id, record)
-      }
-
-      for (const record of records) {
-        const was = lying.get(record.id)
-        if (wins && was && !wins(record, was)) continue
+      result = await work(target, (record, was) => {
         const next = touch ? ({ ...record, updatedAt: stampAfter(was?.updatedAt, now) } as R[S]) : record
         target.put(next)
         dirty?.put({ store, id: next.id, at: next.updatedAt } satisfies DirtyRef<R>)
-        lying.set(next.id, next)
-        saved.push(next)
-      }
+        count += 1
+        return next
+      })
     } catch (error) {
       try {
         tx.abort()
@@ -937,11 +928,42 @@ export function createDb<R extends StoreMap>(
     }
 
     await done
-    if (saved.length > 0) {
-      announce({ store, origin, count: saved.length })
+    if (count > 0) {
+      announce({ store, origin, count })
       tellNeighbours(store)
     }
-    return saved
+    return result
+  }
+
+  /** Записи целиком. `wins` — чья версия останется; возвращает записанное. */
+  async function write<S extends S_>(
+    store: S,
+    records: readonly R[S][],
+    origin: Origin,
+    wins?: (incoming: R[S], current: R[S]) => boolean,
+  ): Promise<R[S][]> {
+    if (records.length === 0) return []
+
+    return transact(store, origin, async (target, save) => {
+      /** Лежащие версии по id. Обновляются по ходу: запись бывает в пачке дважды. */
+      const lying = new Map<string, R[S]>()
+      if (origin === 'local' || wins) {
+        const present = await Promise.all(
+          records.map((record) => req<R[S] | undefined>(target.get(record.id))),
+        )
+        for (const record of present) if (record) lying.set(record.id, record)
+      }
+
+      const saved: R[S][] = []
+      for (const record of records) {
+        const was = lying.get(record.id)
+        if (wins && was && !wins(record, was)) continue
+        const next = save(record, was)
+        lying.set(next.id, next)
+        saved.push(next)
+      }
+      return saved
+    })
   }
 
   /** Правка на этом устройстве: двигает `updatedAt`, метит грязной. */
@@ -953,6 +975,78 @@ export function createDb<R extends StoreMap>(
 
   async function putMany<S extends S_>(store: S, records: readonly R[S][]): Promise<R[S][]> {
     return write(store, records, 'local')
+  }
+
+  /**
+   * «Сохранить» в форме правки (Я-68): поля, которые человек изменил, — поверх
+   * того, что лежит в базе сейчас. `opened` — запись, с которой форму открыли,
+   * `edited` — собранная из неё. Остальные поля, правленные тем временем в другом
+   * окне или приехавшие обменом, остаются свежими.
+   *
+   * Удалённую не воскрешает: `gone` — и ничего не записано. Менять нечего —
+   * тоже не пишет. Что сказать человеку — `ui/EditedNote.tsx`.
+   */
+  async function putEdited<S extends S_>(
+    store: S,
+    opened: R[S],
+    edited: R[S],
+    options: EditOptions<R[S]> = {},
+  ): Promise<Edited<R[S]>> {
+    return transact(store, 'local', async (target, save) => {
+      const lying = await req<R[S] | undefined>(target.get(opened.id))
+      const result = applyEdit(lying, opened, edited, options)
+      if (result.kind === 'gone' || sameValue(result.record, lying)) return result
+      return { ...result, record: save(result.record, lying) }
+    })
+  }
+
+  /**
+   * Правка без формы (Я-68) — кнопка, галочка, пункт списка внутри записи:
+   * `change` получает запись, какая лежит сейчас, и возвращает новую; `null` —
+   * не трогать. Два тапа подряд и два окна складываются, а не стирают друг друга.
+   *
+   * `change` — без ожиданий и чистая: бросит — не запишется ничего.
+   *
+   * Отдаёт запись, какой она стала; `null` — записи нет или она удалена.
+   */
+  async function update<S extends S_>(
+    store: S,
+    id: string,
+    change: (fresh: R[S]) => R[S] | null,
+  ): Promise<R[S] | null> {
+    return transact(store, 'local', async (target, save) => {
+      const lying = await req<R[S] | undefined>(target.get(id))
+      if (!lying || lying.deleted) return null
+      const next = change(lying)
+      if (next === null || sameValue(next, lying)) return lying
+      if (next.id !== id) throw new Error(`Правка чужой записи: взята ${id}, отдана ${next.id}`)
+      return save(next, lying)
+    })
+  }
+
+  /**
+   * То же для списка, который живёт несколькими записями (Я-68): порядок
+   * категорий, «На эту неделю». `change` получает живые записи хранилища
+   * и возвращает те, что изменить или завести. Отдаёт записанные.
+   */
+  async function updateMany<S extends S_>(
+    store: S,
+    change: (fresh: R[S][]) => readonly R[S][],
+    options: { includeDeleted?: boolean } = {},
+  ): Promise<R[S][]> {
+    return transact(store, 'local', async (target, save) => {
+      const all = await req<R[S][]>(target.getAll())
+      const lying = new Map(all.map((record) => [record.id, record]))
+      const saved: R[S][] = []
+      for (const record of change(options.includeDeleted ? all : all.filter((each) => !each.deleted))) {
+        const was = lying.get(record.id)
+        if (was && sameValue(record, was)) continue
+        const next = save(record, was)
+        lying.set(next.id, next)
+        saved.push(next)
+      }
+      return saved
+    })
   }
 
   /**
@@ -969,10 +1063,12 @@ export function createDb<R extends StoreMap>(
    * месте не ставится.
    */
   async function remove<S extends S_>(store: S, id: string): Promise<boolean> {
-    const existing = await get(store, id)
-    if (!existing) return false
-    await put(store, { ...existing, deleted: true })
-    return true
+    return transact(store, 'local', async (target, save) => {
+      const existing = await req<R[S] | undefined>(target.get(id))
+      if (!existing) return false
+      save({ ...existing, deleted: true }, existing)
+      return true
+    })
   }
 
   /**
@@ -1274,6 +1370,9 @@ export function createDb<R extends StoreMap>(
     count,
     put,
     putMany,
+    putEdited,
+    update,
+    updateMany,
     putRemote,
     remove,
     restore,

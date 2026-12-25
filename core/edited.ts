@@ -1,0 +1,92 @@
+/**
+ * Правка формы — поверх свежей записи, а не поверх открытой (Я-68).
+ *
+ * Форма держит запись с той минуты, как её открыли. Тем временем ту же запись
+ * правит соседнее окно или приносит обмен, — и «Сохранить» целиком стирало
+ * чужое, о котором форма не знает. Здесь решается, что взять: поле, которое
+ * человек изменил, — из формы, остальные — какие лежат сейчас.
+ *
+ * Чистая часть, без базы: читает и пишет `db.putEdited` — одной транзакцией.
+ */
+
+import { sortKeys } from './layout.ts'
+import type { Base } from './model.ts'
+
+/** Поля записи; у записи нескольких видов — любого из них. */
+export type FieldOf<T> = T extends unknown ? Exclude<keyof T & string, keyof Base> : never
+
+/** Чем кончилось «Сохранить» — из этого форма говорит человеку (`ui/edited.ts`). */
+export type Edited<T> =
+  /** Записано; чужие правки других полей целы. Менять было нечего — тоже сюда. */
+  | { kind: 'saved'; record: T }
+  /** Записано, но эти поля тем временем изменили и там: осталось из формы, `was` — что стёрто. */
+  | { kind: 'over'; record: T; fields: FieldOf<T>[]; was: T }
+  /** Запись удалена: не записано ничего. `was` — надгробие; нет и его — `undefined`. */
+  | { kind: 'gone'; was: T | undefined }
+
+export type EditOptions<T> = {
+  /**
+   * Поля, верные только вместе: сумма, литры и цена литра. Изменил человек
+   * одно — из формы берутся все, иначе половина была бы своя, половина чужая.
+   */
+  together?: readonly (readonly FieldOf<T>[])[]
+  /** Человек согласился вернуть удалённую. Только по его ответу, не сразу. */
+  revive?: boolean
+}
+
+/**
+ * Одно и то же значение — тем же взглядом, каким его увидит файл репозитория:
+ * порядок ключей не в счёт, `undefined` и отсутствие поля — одно. Пустая строка,
+ * `false` и отсутствие — разное: где «нет поля = включено», снятая галочка —
+ * правка (не как у `differs`: тот решает лишь, спрашивать ли).
+ */
+export function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b))
+}
+
+/** Ставит только `db`. */
+const STAMPED: readonly string[] = ['id', 'updatedAt'] satisfies (keyof Base)[]
+/** Правкой бывают, но человеку как «поле» не называются. */
+const SERVICE: readonly string[] = ['deleted', 'movedTo'] satisfies (keyof Base)[]
+
+const fieldsOf = (record: Base) => record as unknown as Record<string, unknown>
+
+/**
+ * `lying` — что в базе сейчас, `opened` — с чем форму открыли, `edited` — что
+ * она отдаёт. Удаляет ли человек сам (`edited.deleted`) или возвращает
+ * удалённое (`opened.deleted`) — это правка, а не помеха.
+ */
+export function applyEdit<T extends Base>(
+  lying: T | undefined,
+  opened: T,
+  edited: T,
+  { together = [], revive = false }: EditOptions<T> = {},
+): Edited<T> {
+  if (opened.id !== edited.id) throw new Error(`Правка чужой записи: открыта ${opened.id}, отдана ${edited.id}`)
+
+  const lost = !lying || (lying.deleted && !opened.deleted && !edited.deleted)
+  if (lost && !revive) return { kind: 'gone', was: lying }
+  if (!lying) return { kind: 'saved', record: edited }
+
+  const [now, before, after] = [fieldsOf(lying), fieldsOf(opened), fieldsOf(edited)]
+  const mine = new Set(
+    [...Object.keys(before), ...Object.keys(after)].filter(
+      (field) => !STAMPED.includes(field) && !sameValue(before[field], after[field]),
+    ),
+  )
+  for (const group of together) if (group.some((field) => mine.has(field))) for (const field of group) mine.add(field)
+
+  const next = { ...now }
+  if (lost) for (const field of SERVICE) delete next[field]
+  for (const field of mine) {
+    if (after[field] === undefined) delete next[field]
+    else next[field] = after[field]
+  }
+
+  const record = next as unknown as T
+  const fields = [...mine].filter(
+    (field) =>
+      !SERVICE.includes(field) && !sameValue(now[field], before[field]) && !sameValue(now[field], after[field]),
+  ) as FieldOf<T>[]
+  return fields.length === 0 ? { kind: 'saved', record } : { kind: 'over', record, fields, was: lying }
+}
