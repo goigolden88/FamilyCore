@@ -176,6 +176,12 @@ function number(match: string, before: string, digits: string): string {
   return long && !day ? `${before}…` : match
 }
 
+/** Вложенные «ёлочки» — внешними: внутренние к этому времени уже без содержимого. */
+function unnest(text: string): string {
+  const outer = text.replace(/«[^«»]*(?:«[^«»]*»[^«»]*)+»/g, '«…»')
+  return outer === text ? text : unnest(outer)
+}
+
 /**
  * Текст ошибки без содержимого записей, адресов и доступа. Ошибка уходит
  * в репозиторий данных и в отчёт, а отчёт — в публичный issue.
@@ -212,8 +218,7 @@ export function cleanMessage(message: string): string {
     .replace(/(репозитори[а-яё]*\s+)[\w.-]+\/[\w.-]+/gi, '$1…')
     .replace(/(^|[\s([,:=«“„"'`])([A-Za-z0-9][\w.-]*)\/([\w.-]+)((?:\/[\w.-]*)*)/g, pair)
     .replace(/«([^«»]*)»/g, (match, inside) => (SURE_NAME.test(inside) ? match : '«…»'))
-    // Вложенные «…»: после первого прохода внешние кавычки остались с многоточием внутри.
-    .replace(/«[^»]*«[^»]*»[^«]*»/g, '«…»')
+    .replace(/«.*»/gs, unnest)
     .replace(/«[^»]*$/, '«…')
     .replace(/„[^„“”]*(?:[“”]|$)|“[^“”]*(?:”|$)/g, (match) => (match[0] === '„' ? '„…“' : '“…”'))
     .replace(/(^|[\s([,:=])[‘’‚][^‘’\n]*(?:[‘’](?![\wа-яё])|$)/gi, '$1‘…’')
