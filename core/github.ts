@@ -196,6 +196,10 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
 
   /** `incoming` — сколько байт ждать в ответе, если их много. */
   async function call<T>(path: string, init: RequestInit = {}, incoming = 0): Promise<T> {
+    // Заголовок с таким знаком браузер не отправит вовсе — и это не «нет связи».
+    if (!/^[\x21-\x7e]*$/.test(token)) {
+      throw new GitHubError('В токене лишний знак — пробел или невидимый. Скопируй токен заново и вставь целиком.', { badToken: true })
+    }
     let response: Response
     // Кириллица — два байта на знак; считать точно — значит держать копию тела.
     const outgoing = typeof init.body === 'string' ? init.body.length * 2 : 0
@@ -292,6 +296,10 @@ export function createClient({ repo, token, fetch = globalThis.fetch }: ClientOp
       // «Git Repository is empty» тоже приходит как 409, но это не гонка,
       // а репозиторий без единого коммита. Повторять такое бессмысленно.
       const empty = detail.toLowerCase().includes('empty')
+      // Правила ветки отказывают тем же кодом, что и гонка, но сами не пройдут.
+      if (/rule violation|protected branch|pull request/i.test(detail)) {
+        return new GitHubError(`GitHub не пускает запись в ветку «${repo.branch}»: ${detail}`, { status })
+      }
       return new GitHubError(
         // Текст GitHub («Update is not a fast forward») человеку ничего
         // не говорит — называем то, что случилось (Р-62 «Дневников»).

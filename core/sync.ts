@@ -526,7 +526,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     try {
       return await api.createFirst(layout.metaFile(), `${config.name}: заведение репозитория данных`)
     } catch (error) {
-      if (error instanceof GitHubError && error.status === 404) throw error
+      if (error instanceof GitHubError && (error.status === 404 || error.temporary || error.conflict)) throw error
       const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
       throw new Error(
         `Не вышло положить первый файл в пустой репозиторий: ${text}. ` +
@@ -710,6 +710,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
    */
   function baseFailed(error: unknown): null {
     const text = error instanceof Error ? error.message : 'Неизвестная ошибка'
+    passing = true
     publish({ state: 'error', error: text, badToken: false, deferred: false })
     retry()
     // В журнал — один раз, а не каждым повтором.
@@ -779,7 +780,8 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
         badToken: error instanceof GitHubError && error.badToken,
         deferred: false,
       })
-      if (temporary(error)) retry()
+      passing = temporary(error)
+      if (passing) retry()
       await refreshStatus()
       await shareOffline()
       return null
@@ -794,6 +796,8 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
   let lastAuto = 0
   /** Сколько повторов назначено подряд: от этого растёт пауза. */
   let fails = 0
+  /** Последняя ошибка — из тех, что проходят сами. */
+  let passing = true
   /** Сеть только что вернулась: первый отказ — скорее всего, от прежней или ещё не ожившей. */
   let networkBack = false
   /** Правка легла после начала последнего прохода: он её мог и не взять. */
@@ -887,7 +891,7 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     function online(): void {
       networkBack = true
       fails = 0
-      if (status.state === 'error') later(Math.min(QUIET_MS, Math.max(0, lastAuto + QUIET_MS - Date.now())))
+      if (status.state === 'error' && passing) later(Math.min(QUIET_MS, Math.max(0, lastAuto + QUIET_MS - Date.now())))
       else wake()
     }
 
