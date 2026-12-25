@@ -16,10 +16,12 @@ describe('что сказать после «Сохранить» — Я-68', ()
   })
 
   it('поверх — поля их именами на форме; без имени — не техническим', () => {
-    expect(editedText(over('minutes', 'date'), names)).toContain('минуты, день изменили')
-    expect(editedText(over('minutes', 'note'), names)).toContain('минуты и другое изменили')
-    expect(editedText(over('note'), names)).toContain('то же самое изменили')
-    expect(editedText(over('minutes', 'date'), { minutes: 'время', date: 'время' })).toContain('открыта, время изменили')
+    expect(editedText(over('minutes', 'date'), names)).toBe(
+      'Записано. Пока форма была открыта, в другом окне или на другом устройстве изменили и это: минуты, день. Осталось ваше.',
+    )
+    expect(editedText(over('minutes', 'note'), names)).toContain('изменили и это: минуты и другое.')
+    expect(editedText(over('note'), names)).toContain('изменили то же самое.')
+    expect(editedText(over('minutes', 'date'), { minutes: 'время', date: 'время' })).toContain('и это: время.')
   })
 
   const buttons = (result: Edited<Session> | null) =>
@@ -37,5 +39,13 @@ describe('что сказать после «Сохранить» — Я-68', ()
     const replaced: Edited<Session> = { kind: 'gone', was: { ...record, deleted: true, movedTo: 's2' } }
     expect(buttons(replaced)).toEqual(['Понятно'])
     expect(editedText(replaced, names)).toContain('заменили другой')
+  })
+
+  it('возвращать не к чему — кнопки нет', () => {
+    const html = renderToStaticMarkup(
+      createElement(EditedNote<Session>, { result: { kind: 'gone', was: undefined }, names, onClose() {} }),
+    )
+    expect(html).toContain('Понятно')
+    expect(html).not.toContain('Вернуть')
   })
 })

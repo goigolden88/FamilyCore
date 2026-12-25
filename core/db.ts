@@ -1005,7 +1005,9 @@ export function createDb<R extends StoreMap>(
    * `change` получает запись, какая лежит сейчас, и возвращает новую; `null` —
    * не трогать. Два тапа подряд и два окна складываются, а не стирают друг друга.
    *
-   * `change` — без ожиданий и чистая: бросит — не запишется ничего.
+   * `change` — без ожиданий: бросит — не запишется ничего. Запись даётся копией,
+   * менять её можно и на месте. Вышло то же самое — не пишет; `touch` — пишет:
+   * правка без изменений, ради одного времени («Жду» «Дневников»).
    *
    * Отдаёт запись, какой она стала; `null` — записи нет или она удалена.
    */
@@ -1013,13 +1015,15 @@ export function createDb<R extends StoreMap>(
     store: S,
     id: string,
     change: (fresh: R[S]) => R[S] | null,
+    options: { touch?: boolean } = {},
   ): Promise<R[S] | null> {
     return transact(store, 'local', async (target, save) => {
       const lying = await req<R[S] | undefined>(target.get(id))
       if (!lying || lying.deleted) return null
-      const next = change(lying)
-      if (next === null || sameValue(next, lying)) return lying
-      if (next.id !== id) throw new Error(`Правка чужой записи: взята ${id}, отдана ${next.id}`)
+      const next = change(structuredClone(lying))
+      if (next === null || (!options.touch && sameValue(next, lying))) return lying
+      // Без самих `id`: бывают из названия, а текст ошибки уходит в журнал (Я-65).
+      if (next.id !== id) throw new Error('update: отдана не та запись, которую брали')
       return save(next, lying)
     })
   }
@@ -1038,7 +1042,8 @@ export function createDb<R extends StoreMap>(
       const all = await req<R[S][]>(target.getAll())
       const lying = new Map(all.map((record) => [record.id, record]))
       const saved: R[S][] = []
-      for (const record of change(options.includeDeleted ? all : all.filter((each) => !each.deleted))) {
+      const fresh = structuredClone(options.includeDeleted ? all : all.filter((each) => !each.deleted))
+      for (const record of change(fresh)) {
         const was = lying.get(record.id)
         if (was && sameValue(record, was)) continue
         const next = save(record, was)

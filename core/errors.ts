@@ -170,12 +170,21 @@ function pair(match: string, before: string, first: string, second: string, rest
   return rest === '' && (file || media) ? match : `${before}…`
 }
 
-/** После этих слов число — место в тексте или версия: «position 4821», «version 1.12.10», «v1.12.10». */
-const BEFORE_TECH = /(?:^|[^\wа-яё])(?:(?:position|line|column|version|верси[а-яё]*)\s|v\d+\.)$/i
+/** После слова — место в тексте, одним числом: «position 4821». */
+const BEFORE_PLACE = /(?:^|[^\wа-яё])(?:position|line|column) $/i
+/** Версия: «version 1.12.10»; у «v1.12.10» первое число уже позади. Не дата: год длиннее. */
+const BEFORE_VERSION = /(?:^|[^\wа-яё])(?:(?:version|верси[а-яё]*) |v\d+\.)$/i
+const VERSION = /^\d{1,3}(?:\.\d{1,3}){0,3}$/
+
+function technical(lead: string, digits: string): boolean {
+  return (BEFORE_PLACE.test(lead) && /^\d{1,7}$/.test(digits)) || (BEFORE_VERSION.test(lead) && VERSION.test(digits))
+}
 
 /** Сумма, телефон — многоточием; день и месяц, код ответа, «line 1 column 49» остаются. */
 function number(match: string, before: string, digits: string, at: number, text: string): string {
-  if (BEFORE_TECH.test(text.slice(Math.max(0, at - 20), at) + before)) return match
+  const lead = text.slice(Math.max(0, at - 20), at) + before
+  // Ровно слово и число: с «+» и с чем-то ещё следом — уже телефон или сумма.
+  if (match === before + digits && technical(lead, digits)) return match
   const day = /^(?:19|20)\d\d-\d\d(?:-\d\d)?$/.test(digits)
   const long = digits.replace(/\D/g, '').length >= 4 || /[.,]\d\d$/.test(digits)
   return long && !day ? `${before}…` : match

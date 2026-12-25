@@ -26,8 +26,15 @@ export type Edited<T> =
 
 export type EditOptions<T> = {
   /**
+   * Та же сборка из черновика, которого человек не трогал. Изменённым считается
+   * отличие от неё, а не от открытой записи: форма приводит поля к своему виду
+   * сама (не было — стало `''`, список — в порядке чипов), и это не правка.
+   */
+  untouched?: T | undefined
+  /**
    * Поля, верные только вместе: сумма, литры и цена литра. Изменил человек
    * одно — из формы берутся все, иначе половина была бы своя, половина чужая.
+   * Группы с общим полем тянут друг друга, порядок не важен.
    */
   together?: readonly (readonly FieldOf<T>[])[]
   /** Человек согласился вернуть удалённую. Только по его ответу, не сразу. */
@@ -60,21 +67,25 @@ export function applyEdit<T extends Base>(
   lying: T | undefined,
   opened: T,
   edited: T,
-  { together = [], revive = false }: EditOptions<T> = {},
+  { untouched = opened, together = [], revive = false }: EditOptions<T> = {},
 ): Edited<T> {
-  if (opened.id !== edited.id) throw new Error(`Правка чужой записи: открыта ${opened.id}, отдана ${edited.id}`)
+  // Без самих `id`: бывают из названия, а текст ошибки уходит в журнал (Я-65).
+  if (opened.id !== edited.id) throw new Error('putEdited: отдана не та запись, которую открывали')
 
   const lost = !lying || (lying.deleted && !opened.deleted && !edited.deleted)
   if (lost && !revive) return { kind: 'gone', was: lying }
   if (!lying) return { kind: 'saved', record: edited }
 
-  const [now, before, after] = [fieldsOf(lying), fieldsOf(opened), fieldsOf(edited)]
+  const [now, before, clean, after] = [fieldsOf(lying), fieldsOf(opened), fieldsOf(untouched), fieldsOf(edited)]
   const mine = new Set(
-    [...Object.keys(before), ...Object.keys(after)].filter(
-      (field) => !STAMPED.includes(field) && !sameValue(before[field], after[field]),
+    [...Object.keys(clean), ...Object.keys(after)].filter(
+      (field) => !STAMPED.includes(field) && !sameValue(clean[field], after[field]),
     ),
   )
-  for (const group of together) if (group.some((field) => mine.has(field))) for (const field of group) mine.add(field)
+  for (let size = -1; size !== mine.size; ) {
+    size = mine.size
+    for (const group of together) if (group.some((field) => mine.has(field))) for (const field of group) mine.add(field)
+  }
 
   const next = { ...now }
   if (lost) for (const field of SERVICE) delete next[field]

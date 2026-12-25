@@ -107,6 +107,54 @@ describe('что взять из формы, а что из базы', () => {
     })
   })
 
+  it('группы с общим полем тянут друг друга в любом порядке', () => {
+    const opened = meal({ liters: 10, price: 6, money: { amount: 60, currency: 'PLN' } })
+    const lying = { ...opened, price: 7, money: { amount: 70, currency: 'PLN' } }
+    const edited = { ...opened, liters: 12 }
+    const groups: ('liters' | 'price' | 'money')[][] = [['liters', 'price'], ['price', 'money']]
+    const direct = applyEdit(lying, opened, edited, { together: groups })
+    expect(direct).toMatchObject({ kind: 'over', fields: ['price', 'money'], record: edited })
+    expect(applyEdit(lying, opened, edited, { together: [...groups].reverse() })).toEqual(direct)
+  })
+
+  it('вид сменили там, поле прежнего вида вписали здесь — запись остаётся цельной', () => {
+    type Entry = Base & { kind: string; station?: string; what?: string }
+    const opened: Entry = { id: 'e', updatedAt: T1, kind: 'заправка' }
+    const lying: Entry = { ...opened, kind: 'ремонт', what: 'масло' }
+    expect(
+      applyEdit(lying, opened, { ...opened, station: 'Шелл' }, { together: [['kind', 'station', 'what']] }),
+    ).toEqual({ kind: 'over', record: { ...opened, station: 'Шелл' }, fields: ['kind', 'what'], was: lying })
+  })
+
+  describe('приведённое формой к своему виду — не правка', () => {
+    // Как у событий «Злотых»: пустое поле есть всегда, отмеченные — по порядку нажатий.
+    type Draft = { name: string; note: string; tags: string[] }
+    const draftOf = (record: Meal): Draft => ({ name: record.name, note: record.note ?? '', tags: record.tags ?? [] })
+    const build = (draft: Draft, record: Meal): Meal => ({ ...record, ...draft, tags: [...draft.tags].sort() })
+
+    const opened = meal({ tags: ['б', 'а'] })
+    const lying = meal({ tags: ['б', 'а', 'в'], note: 'с телефона' })
+    const start = draftOf(opened)
+    const untouched = build(start, opened)
+
+    it('с `untouched` чужое цело', () => {
+      // Галочку сняли и вернули: отмеченный уехал в конец.
+      const edited = build({ ...start, name: 'Ужин', tags: ['а', 'б'] }, opened)
+      expect(applyEdit(lying, opened, edited, { untouched })).toEqual({ kind: 'saved', record: { ...lying, name: 'Ужин' } })
+      // Без него ядру не отличить — потому он и в чеклисте.
+      expect(applyEdit(lying, opened, edited)).toMatchObject({ record: { tags: ['а', 'б'], note: '' } })
+    })
+
+    it('а настоящая правка тех же полей — пишется', () => {
+      const edited = build({ ...start, note: 'моя', tags: ['а'] }, opened)
+      expect(applyEdit(opened, opened, edited, { untouched })).toMatchObject({
+        kind: 'saved',
+        record: { note: 'моя', tags: ['а'] },
+      })
+      expect(applyEdit(lying, opened, edited, { untouched })).toMatchObject({ kind: 'over', fields: ['tags', 'note'] })
+    })
+  })
+
   it('удалённую не трогает; с согласия — возвращает поверх того, что в ней было', () => {
     const lying = meal({ note: 'дописали', deleted: true, movedTo: 'x' })
     const edited = meal({ name: 'Ужин' })
@@ -129,8 +177,10 @@ describe('что взять из формы, а что из базы', () => {
     expect(applyEdit(gone, gone, meal())).toEqual({ kind: 'saved', record: meal() })
   })
 
-  it('чужой id — ошибка, а не запись', () => {
-    expect(() => applyEdit(meal(), meal(), { ...meal(), id: 'другая' })).toThrow('чужой записи')
+  it('чужой id — ошибка, а не запись; самих id в тексте нет: бывают из названия', () => {
+    expect(() => applyEdit(meal(), meal(), { ...meal(), id: 'dish:обед' })).toThrow(
+      /^putEdited: отдана не та запись, которую открывали$/,
+    )
   })
 })
 
@@ -230,6 +280,57 @@ describe('два окна одной базы', () => {
     expect(await one.listDirty()).toEqual([])
   })
 
+  it('форма осталась после «поверх»: открытое — отданное ею, и возврат к прежнему значению пишется', async () => {
+    const opened = await one.put('sessions', session({ minutes: 30 }))
+    await two.putEdited('sessions', opened, { ...opened, minutes: 60, note: 'чужая' })
+    const made = { ...opened, minutes: 45 }
+    expect(await one.putEdited('sessions', opened, made)).toMatchObject({ kind: 'over' })
+
+    // Передумал — вернул 30.
+    const back = { ...made, minutes: 30 }
+    expect(await one.putEdited('sessions', made, back)).toMatchObject({
+      kind: 'saved',
+      record: { minutes: 30, note: 'чужая' },
+    })
+    // Нетронутого с тех пор поля второе «Сохранить» не касается.
+    await two.update('sessions', 's1', (fresh) => ({ ...fresh, minutes: 50 }))
+    expect(await one.putEdited('sessions', back, { ...back, date: '2026-12-24' })).toMatchObject({
+      kind: 'saved',
+      record: { minutes: 50, date: '2026-12-24' },
+    })
+  })
+
+  it('правка на месте тоже пишется; вернула null — нет', async () => {
+    await one.put('sessions', session())
+    await one.update('sessions', 's1', (fresh) => {
+      fresh.minutes = 99
+      return null
+    })
+    expect((await two.get('sessions', 's1'))?.minutes).toBe(30)
+    await one.update('sessions', 's1', (fresh) => {
+      fresh.minutes = 40
+      return fresh
+    })
+    expect((await two.get('sessions', 's1'))?.minutes).toBe(40)
+    await one.updateMany('sessions', (all) => {
+      for (const each of all) each.minutes += 1
+      return all
+    })
+    expect((await two.get('sessions', 's1'))?.minutes).toBe(41)
+  })
+
+  it('`touch` — правка ради времени: двигает его, метит к отправке, чужого не стирает, удалённую не будит', async () => {
+    await one.put('sessions', session())
+    const lying = await two.update('sessions', 's1', (fresh) => ({ ...fresh, note: 'чужая' }))
+    await one.clearDirty(await one.listDirty())
+    const touched = await one.update('sessions', 's1', (fresh) => fresh, { touch: true })
+    expect(touched).toMatchObject({ note: 'чужая' })
+    expect(touched!.updatedAt > lying!.updatedAt).toBe(true)
+    expect(await one.listDirty()).toHaveLength(1)
+    await two.remove('sessions', 's1')
+    expect(await one.update('sessions', 's1', (fresh) => fresh, { touch: true })).toBeNull()
+  })
+
   it('`update`: двадцать тапов из двух окон складываются', async () => {
     await one.put('sessions', session({ minutes: 0 }))
     await Promise.all(
@@ -243,7 +344,9 @@ describe('два окна одной базы', () => {
   it('`update`: нет записи или удалена — null и ни следа; чужой id и сбой — ничего не записано', async () => {
     const opened = await one.put('sessions', session())
     expect(await one.update('sessions', 'нет', (fresh) => fresh)).toBeNull()
-    await expect(one.update('sessions', 's1', (fresh) => ({ ...fresh, id: 's2' }))).rejects.toThrow('чужой записи')
+    await expect(one.update('sessions', 's1', (fresh) => ({ ...fresh, id: 's2' }))).rejects.toThrow(
+      /^update: отдана не та запись, которую брали$/,
+    )
     await expect(
       one.updateMany('sessions', (all) => {
         all.push(session({ id: 's3' }))

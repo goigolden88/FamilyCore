@@ -108,6 +108,22 @@ describe('содержимое записей в текст ошибки не п
     expect(cleanMessage(`Error: ${'слово '.repeat(165)} ivan.petrov@gmail.com`)).not.toContain('ivan')
   })
 
+  it('место в тексте и версия — одно короткое число; телефон и сумма за тем же словом вымараны', () => {
+    for (const message of [
+      'Error: line 3 79161234567',
+      'Error: line 79161234567',
+      'Error: line 12\n1 250 000',
+      'Error: position +7 (921) 555-12-34',
+      'Error: position 48250,50',
+      'Error: файл версии 3 48250,50',
+      'Error: версия 48250',
+      'Error: версия 25.12.1990',
+      'Error: v1.48250',
+    ]) {
+      expect(cleanMessage(message), message).not.toMatch(/7916|250|555|1990/)
+    }
+  })
+
   it('имена из кода остаются — без них ошибку не найти', () => {
     for (const message of [
       "TypeError: undefined is not an object (evaluating 'e.items[0].name')",

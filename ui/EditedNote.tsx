@@ -8,7 +8,8 @@ import { editedText, type FieldNames } from './edited.ts'
  *
  * Удалённую возвращает только кнопка: `onRevive` — то же «Сохранить»
  * с `{ revive: true }`. Заменённую другой (`movedTo`) не предлагает: вышло бы
- * дважды одно и то же (Я-54). `onClose` — закрыть форму.
+ * дважды одно и то же (Я-54). Нет `onRevive` — тоже: возвращать не к чему,
+ * удалено и то, чему запись принадлежит. `onClose` — закрыть форму.
  */
 export function EditedNote<T extends Base>({
   result,
@@ -18,24 +19,24 @@ export function EditedNote<T extends Base>({
 }: {
   result: Edited<T> | null
   names: FieldNames<T>
-  onRevive: () => void
+  onRevive?: (() => void) | undefined
   onClose: () => void
 }) {
   if (!result || result.kind === 'saved') return null
   const gone = result.kind === 'gone'
-  const replaced = gone && result.was?.movedTo !== undefined
+  const revive = gone && result.was?.movedTo === undefined ? onRevive : undefined
 
   return (
     <div role="alert">
       <p className={gone ? 'error' : undefined}>{editedText(result, names)}</p>
       <div className="row row--wrap">
-        {gone && !replaced && (
-          <button type="button" className="btn" onClick={onRevive}>
+        {revive && (
+          <button type="button" className="btn" onClick={revive}>
             Вернуть с моей правкой
           </button>
         )}
         <button type="button" className="btn" onClick={onClose}>
-          {gone && !replaced ? 'Оставить удалённой' : 'Понятно'}
+          {revive ? 'Оставить удалённой' : 'Понятно'}
         </button>
       </div>
     </div>
