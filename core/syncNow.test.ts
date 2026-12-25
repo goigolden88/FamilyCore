@@ -14,11 +14,13 @@ import { createSync, RETRY_MS } from './sync.ts'
  */
 
 const db = createDb(shelf)
-const { getStatus, saveConfig, syncNow } = createSync(shelf, db)
+/** Своя на каждый тест: повтор, назначенный одним, не должен жить в другом. */
+let { getStatus, saveConfig, syncNow } = createSync(shelf, db)
 
 beforeEach(async () => {
   await db.close().catch(() => {})
   globalThis.indexedDB = new IDBFactory()
+  ;({ getStatus, saveConfig, syncNow } = createSync(shelf, db))
 })
 
 afterEach(async () => {

@@ -49,7 +49,6 @@ export type BellDb = {
   readonly demo: boolean
   readonly name: string
   onChange(listener: (event: { store: string }) => void): () => void
-  changedOutside(store: string): void
 }
 
 /**
@@ -368,26 +367,18 @@ export function createBell(
 
   // ─── Свежее с других устройств ───────────────────────────────────────────
 
-  const channel = () => (typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(`${db.name}:changed`))
-
   /**
    * Только в работнике. Не вышло — нет сети, токена, база занята — молча
    * дальше: показ от обмена не зависит.
    *
-   * Экран мог быть открыт — о пришедших записях ему говорится сразу, у каждой:
-   * синхронизация бывает дольше, чем её ждёт показ, а не знающий о пришедшем
-   * экран правкой старой копии затёр бы новую.
+   * Экран мог быть открыт — о пришедших записях ему говорит сама база, у каждой
+   * (Я-66): синхронизация бывает дольше, чем её ждёт показ, а не знающий
+   * о пришедшем экран правкой старой копии затёр бы новую.
    */
   async function refresh(): Promise<void> {
     if (!setup.refresh) return
-    const out = channel()
-    const off = db.onChange(({ store }) => out?.postMessage([store]))
     // Нет сети — считаем по тому, что есть.
     const done = (async () => setup.refresh?.())().catch(() => undefined)
-    void done.then(() => {
-      off()
-      out?.close()
-    })
     // Опоздавшее ляжет в базу само, просто не в этот показ.
     await Promise.race([done, new Promise((resolve) => setTimeout(resolve, REFRESH_LIMIT))])
   }
@@ -531,18 +522,11 @@ export function createBell(
     }
 
     const off = db.onChange(later)
-    const incoming = channel()
-    if (incoming) {
-      incoming.onmessage = ({ data }: MessageEvent<string[]>) => {
-        for (const store of data) db.changedOutside(store)
-      }
-    }
     window.addEventListener('online', run)
     document.addEventListener('visibilitychange', onVisibility)
     run()
     return () => {
       off()
-      incoming?.close()
       window.removeEventListener('online', run)
       document.removeEventListener('visibilitychange', onVisibility)
       if (timer) clearTimeout(timer)

@@ -113,7 +113,6 @@ function app(over: Partial<BellSetup> & { topics?: BellSetup['topics']; extra?: 
           listeners.add(listener)
           return () => listeners.delete(listener)
         },
-        changedOutside: () => undefined,
       },
       time: '20:00',
       topics: [
@@ -463,35 +462,24 @@ describe('база «Звонка» не открылась', () => {
 })
 
 describe('свежее с другого устройства и открытый экран', () => {
-  it('синхронизация дольше показа — экран всё равно узнаёт, и подписка снимается', async () => {
-    const posted: string[][] = []
-    let closed = 0
+  it('о пришедшем говорит сама база (Я-66): работник второй раз не шлёт и подписок не держит', async () => {
+    const opened: string[] = []
     vi.stubGlobal(
       'BroadcastChannel',
       class {
-        postMessage(stores: string[]) {
-          posted.push(stores)
-        }
-        close() {
-          closed += 1
+        constructor(name: string) {
+          opened.push(name)
         }
       },
     )
     vi.useFakeTimers()
     vi.setSystemTime(at(20))
     try {
-      let finish = () => undefined as void
-      const { ring, listeners } = app({ refresh: () => new Promise<void>((done) => (finish = done)) })
+      const { ring, listeners } = app({ refresh: () => new Promise<void>(() => undefined) })
       const shown = ring(dayAlarm())
       await vi.advanceTimersByTimeAsync(8_000)
       expect((await shown)[0]?.title).toBe('День пуст')
-
-      await vi.advanceTimersByTimeAsync(1_000)
-      for (const listener of listeners) listener({ store: 'sessions' })
-      expect(posted).toEqual([['sessions']])
-      finish()
-      await vi.advanceTimersByTimeAsync(0)
-      expect([listeners.size, closed]).toEqual([0, 1])
+      expect([opened, listeners.size]).toEqual([[], 0])
     } finally {
       vi.unstubAllGlobals()
     }
@@ -675,7 +663,7 @@ describe('тишина и пояс', () => {
 describe('подключение', () => {
   it('демо — звонка нет: сервер не зовётся, напоминания прежние', async () => {
     const zvonok = new Proxy({}, { get: () => () => { throw new Error('сервер позван') } }) as never
-    const db = { demo: true, name: 'polka-demo', onChange: () => () => undefined, changedOutside: () => undefined }
+    const db = { demo: true, name: 'polka-demo', onChange: () => () => undefined }
     const reminders = createReminders(
       memory(),
       { topics: () => Promise.resolve([]), idle: { title: '', body: '', tag: 't1', target: '/' } },

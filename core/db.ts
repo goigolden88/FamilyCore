@@ -353,8 +353,10 @@ export const family = {
     })
   },
 
-  async setExpires(value: string | null): Promise<void> {
+  /** `of` — чей это срок: сменили или забыли токен, пока ждали ответа, — чужой не пишется (Я-67). */
+  async setExpires(value: string | null, of?: string): Promise<void> {
     await inFamily('readwrite', async ({ token }) => {
+      if (of !== undefined && (await valueOf(token, 'token')) !== of) return
       if (value) token.put({ key: 'expires', value })
       else token.delete('expires')
     })
@@ -503,7 +505,8 @@ export function createDb<R extends StoreMap>(
 
   /**
    * Записи пришли не через это соединение: их принёс работник, пока экран был
-   * открыт (Я-51). База общая и уже новая — экранам остаётся перечитать.
+   * открыт (Я-51), или записало соседнее окно (Я-66). База общая и уже новая —
+   * экранам остаётся перечитать.
    */
   function changedOutside(store: string): void {
     if ((SYNCED as readonly string[]).includes(store)) announce({ store: store as S_, origin: 'remote', count: 1 })
@@ -517,6 +520,39 @@ export function createDb<R extends StoreMap>(
       } catch {
         // Некому сообщить: сюда попадает только ошибка самого подписчика.
       }
+    }
+  }
+
+  // ─── Соседние окна ───────────────────────────────────────────────────────
+
+  /**
+   * Канал «в базе новое» между окнами и работником одного приложения (Я-66):
+   * каждый говорит о записанном собой и слушает остальных. Без него окно,
+   * открытое раньше, держит старую запись и первой же правкой стирает чужую.
+   *
+   * Объект — один на страницу, и слушает, и пишет: своего сообщения канал
+   * не возвращает. Имя и вид сообщения — прежние (Я-51): рядом бывает
+   * окно или работник на прежнем ядре. Нет канала у браузера — живём без него.
+   */
+  let neighbours: BroadcastChannel | null = null
+
+  function listenNeighbours(): BroadcastChannel | null {
+    if (neighbours || typeof BroadcastChannel === 'undefined') return neighbours
+    neighbours = new BroadcastChannel(`${name}:changed`)
+    neighbours.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (Array.isArray(data)) for (const store of data) changedOutside(String(store))
+    }
+    // В node открытый канал не дал бы процессу закончиться; у браузера метода нет.
+    ;(neighbours as { unref?: () => void }).unref?.()
+    return neighbours
+  }
+
+  /** Только после того, как запись легла: сосед перечитает сразу. */
+  function tellNeighbours(store: S_): void {
+    try {
+      listenNeighbours()?.postMessage([store])
+    } catch {
+      // Канал закрыт вместе со страницей — запись от этого не хуже.
     }
   }
 
@@ -536,6 +572,7 @@ export function createDb<R extends StoreMap>(
 
   function open(): Promise<IDBDatabase> {
     if (connection) return connection
+    listenNeighbours()
 
     let created = false
     const mine: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
@@ -900,7 +937,10 @@ export function createDb<R extends StoreMap>(
     }
 
     await done
-    if (saved.length > 0) announce({ store, origin, count: saved.length })
+    if (saved.length > 0) {
+      announce({ store, origin, count: saved.length })
+      tellNeighbours(store)
+    }
     return saved
   }
 
@@ -984,6 +1024,7 @@ export function createDb<R extends StoreMap>(
       // Записал не экран, которому эти записи принадлежат: тем, кто своих правок
       // не перечитывает, это такое же чужое изменение, как пришедшее с сервера.
       changedOutside(store)
+      tellNeighbours(store)
     }
     return total
   }
@@ -1262,6 +1303,8 @@ export function createDb<R extends StoreMap>(
       try {
         if (connection) (await connection).close()
       } finally {
+        neighbours?.close()
+        neighbours = null
         connection = null
         known = null
       }
