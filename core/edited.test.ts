@@ -133,7 +133,7 @@ describe('что взять из формы, а что из базы', () => {
     const { liters: _liters, price: _price, ...bare } = opened
     const lying: Entry = { ...bare, kind: 'ремонт', what: 'масло', amount: 500 }
     const edited = { ...opened, price: 7, amount: 35 }
-    // Группы — из чеклиста `02`.
+    // Группы — из чеклиста `02-Подключение-формы`.
     const result = applyEdit(lying, opened, edited, {
       together: [
         ['amount', 'liters', 'price'],

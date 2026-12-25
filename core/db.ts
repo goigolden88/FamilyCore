@@ -124,7 +124,7 @@ function finished(tx: IDBTransaction): Promise<void> {
  * месте. Мешает только изменение формы записей, и ровно его тут и ищем
  * (Р-24 «Дневников»).
  *
- * Договор семьи (02-Архитектура, «schemaVersion»): то же правило у файла-копии
+ * Договор семьи (02-Договор, «schemaVersion»): то же правило у файла-копии
  * и у репозитория данных.
  */
 export function checkSnapshotVersion(
