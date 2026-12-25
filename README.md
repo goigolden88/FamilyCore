@@ -18,7 +18,7 @@
 
 ## Кто на нём стоит
 
-[Дневники](https://github.com/goigolden88/Dnevniki), [Делу Время](https://github.com/goigolden88/DeluVremya), [Трапеза](https://github.com/goigolden88/Trapeza), [Злотые](https://github.com/goigolden88/Zloty) и сводный [Тотальный Учёт](https://github.com/goigolden88/TotalUchet).
+[Дневники](https://github.com/goigolden88/Dnevniki), [Делу Время](https://github.com/goigolden88/DeluVremya), [Трапеза](https://github.com/goigolden88/Trapeza), [Злотые](https://github.com/goigolden88/Zloty), [Авто](https://github.com/goigolden88/Avto) и сводный [Тотальный Учёт](https://github.com/goigolden88/TotalUchet).
 
 ## Ваши данные
 
