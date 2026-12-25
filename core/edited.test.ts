@@ -50,6 +50,7 @@ describe('что взять из формы, а что из базы', () => {
       record: meal({ name: 'Ужин', note: 'чужая' }),
       fields: ['name'],
       was: lying,
+      opened: { ...opened, name: 'Ужин' },
     })
   })
 
@@ -123,7 +124,24 @@ describe('что взять из формы, а что из базы', () => {
     const lying: Entry = { ...opened, kind: 'ремонт', what: 'масло' }
     expect(
       applyEdit(lying, opened, { ...opened, station: 'Шелл' }, { together: [['kind', 'station', 'what']] }),
-    ).toEqual({ kind: 'over', record: { ...opened, station: 'Шелл' }, fields: ['kind', 'what'], was: lying })
+    ).toMatchObject({ kind: 'over', record: { ...opened, station: 'Шелл' }, fields: ['kind', 'what'] })
+  })
+
+  it('поле вида, которое ещё и считается из другого, — в обеих группах: ни одной половины', () => {
+    type Entry = Base & { kind: string; amount: number; liters?: number; price?: number; station?: string; what?: string }
+    const opened: Entry = { id: 'e', updatedAt: T1, kind: 'заправка', amount: 30, liters: 5, price: 6 }
+    const { liters: _liters, price: _price, ...bare } = opened
+    const lying: Entry = { ...bare, kind: 'ремонт', what: 'масло', amount: 500 }
+    const edited = { ...opened, price: 7, amount: 35 }
+    // Группы — из чеклиста `02`.
+    const result = applyEdit(lying, opened, edited, {
+      together: [
+        ['amount', 'liters', 'price'],
+        ['kind', 'station', 'what', 'liters', 'price'],
+      ],
+    })
+    expect(result).toMatchObject({ kind: 'over', record: edited })
+    expect(result.kind === 'over' && result.record).not.toHaveProperty('what')
   })
 
   describe('приведённое формой к своему виду — не правка', () => {
@@ -153,6 +171,21 @@ describe('что взять из формы, а что из базы', () => {
       })
       expect(applyEdit(lying, opened, edited, { untouched })).toMatchObject({ kind: 'over', fields: ['tags', 'note'] })
     })
+
+    it('после «поверх» приведённое в открытое не попадает: следующая правка того же поля — не помеха', () => {
+      const there = { ...opened, name: 'Завтрак' }
+      const mine = { ...start, name: 'Ужин' }
+      const first = applyEdit(there, opened, build(mine, opened), { untouched })
+      expect(first).toMatchObject({ kind: 'over', fields: ['name'], opened: { ...opened, name: 'Ужин' } })
+      if (first.kind !== 'over') return
+      expect(first.opened).not.toHaveProperty('note')
+
+      const next = build({ ...mine, note: 'дописал', tags: ['а'] }, first.opened)
+      expect(applyEdit(first.record, first.opened, next, { untouched: build(mine, first.opened) })).toMatchObject({
+        kind: 'saved',
+        record: { name: 'Ужин', note: 'дописал', tags: ['а'] },
+      })
+    })
   })
 
   it('удалённую не трогает; с согласия — возвращает поверх того, что в ней было', () => {
@@ -165,6 +198,17 @@ describe('что взять из формы, а что из базы', () => {
       record: meal({ name: 'Ужин', note: 'дописали' }),
     })
     expect(applyEdit(undefined, meal(), edited, { revive: true })).toEqual({ kind: 'saved', record: edited })
+  })
+
+  it('возврат через форму со сборкой с нуля: `untouched` метки удаления не знает, а запись возвращается', () => {
+    const opened = meal({ deleted: true, movedTo: 'x' })
+    for (const edited of [meal(), meal({ name: 'Ужин' })]) {
+      expect(applyEdit(opened, opened, edited, { untouched: meal() })).toEqual({ kind: 'saved', record: edited })
+    }
+    // И обратно: удаляет человек.
+    expect(applyEdit(meal(), meal(), meal({ deleted: true }), { untouched: meal() })).toMatchObject({
+      record: { deleted: true },
+    })
   })
 
   it('удаление и возврат самим человеком — правка, а не помеха', () => {
@@ -283,8 +327,9 @@ describe('два окна одной базы', () => {
   it('форма осталась после «поверх»: открытое — отданное ею, и возврат к прежнему значению пишется', async () => {
     const opened = await one.put('sessions', session({ minutes: 30 }))
     await two.putEdited('sessions', opened, { ...opened, minutes: 60, note: 'чужая' })
-    const made = { ...opened, minutes: 45 }
-    expect(await one.putEdited('sessions', opened, made)).toMatchObject({ kind: 'over' })
+    const first = await one.putEdited('sessions', opened, { ...opened, minutes: 45 })
+    expect(first.kind).toBe('over')
+    const made = first.kind === 'over' ? first.opened : opened
 
     // Передумал — вернул 30.
     const back = { ...made, minutes: 30 }

@@ -8,7 +8,7 @@ import { EditedNote } from './EditedNote.tsx'
 
 const record: Session = { id: 's1', updatedAt: '2026-12-25T10:00:00.000Z', bookId: 'b1', date: '2026-12-25', minutes: 30 }
 const names = { minutes: 'минуты', date: 'день' }
-const over = (...fields: ('minutes' | 'date' | 'note')[]): Edited<Session> => ({ kind: 'over', record, fields, was: record })
+const over = (...fields: ('minutes' | 'date' | 'note')[]): Edited<Session> => ({ kind: 'over', record, fields, was: record, opened: record })
 
 describe('что сказать после «Сохранить» — Я-68', () => {
   it('без помех — ничего', () => {

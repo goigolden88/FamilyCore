@@ -19,8 +19,12 @@ export type FieldOf<T> = T extends unknown ? Exclude<keyof T & string, keyof Bas
 export type Edited<T> =
   /** Записано; чужие правки других полей целы. Менять было нечего — тоже сюда. */
   | { kind: 'saved'; record: T }
-  /** Записано, но эти поля тем временем изменили и там: осталось из формы, `was` — что стёрто. */
-  | { kind: 'over'; record: T; fields: FieldOf<T>[]; was: T }
+  /**
+   * Записано, но эти поля тем временем изменили и там: осталось из формы, `was` —
+   * что стёрто. `opened` — что считать открытым дальше, если форма осталась на
+   * экране: прежнее открытое с правками человека, без чужих и без приведённых.
+   */
+  | { kind: 'over'; record: T; fields: FieldOf<T>[]; was: T; opened: T }
   /** Запись удалена: не записано ничего. `was` — надгробие; нет и его — `undefined`. */
   | { kind: 'gone'; was: T | undefined }
 
@@ -29,6 +33,7 @@ export type EditOptions<T> = {
    * Та же сборка из черновика, которого человек не трогал. Изменённым считается
    * отличие от неё, а не от открытой записи: форма приводит поля к своему виду
    * сама (не было — стало `''`, список — в порядке чипов), и это не правка.
+   * Метка удаления сравнивается с открытой: сборка с нуля её не знает.
    */
   untouched?: T | undefined
   /**
@@ -76,10 +81,11 @@ export function applyEdit<T extends Base>(
   if (lost && !revive) return { kind: 'gone', was: lying }
   if (!lying) return { kind: 'saved', record: edited }
 
-  const [now, before, clean, after] = [fieldsOf(lying), fieldsOf(opened), fieldsOf(untouched), fieldsOf(edited)]
+  const [now, before, clean, after] = [{ ...fieldsOf(lying) }, fieldsOf(opened), fieldsOf(untouched), fieldsOf(edited)]
   const mine = new Set(
-    [...Object.keys(clean), ...Object.keys(after)].filter(
-      (field) => !STAMPED.includes(field) && !sameValue(clean[field], after[field]),
+    [...Object.keys(before), ...Object.keys(clean), ...Object.keys(after)].filter(
+      (field) =>
+        !STAMPED.includes(field) && !sameValue((SERVICE.includes(field) ? before : clean)[field], after[field]),
     ),
   )
   for (let size = -1; size !== mine.size; ) {
@@ -87,17 +93,21 @@ export function applyEdit<T extends Base>(
     for (const group of together) if (group.some((field) => mine.has(field))) for (const field of group) mine.add(field)
   }
 
-  const next = { ...now }
-  if (lost) for (const field of SERVICE) delete next[field]
-  for (const field of mine) {
-    if (after[field] === undefined) delete next[field]
-    else next[field] = after[field]
+  /** Поля человека — поверх `under`. */
+  function over(under: Record<string, unknown>): T {
+    const next = { ...under }
+    for (const field of mine) {
+      if (after[field] === undefined) delete next[field]
+      else next[field] = after[field]
+    }
+    return next as unknown as T
   }
 
-  const record = next as unknown as T
+  if (lost) for (const field of SERVICE) delete now[field]
+  const record = over(now)
   const fields = [...mine].filter(
     (field) =>
       !SERVICE.includes(field) && !sameValue(now[field], before[field]) && !sameValue(now[field], after[field]),
   ) as FieldOf<T>[]
-  return fields.length === 0 ? { kind: 'saved', record } : { kind: 'over', record, fields, was: lying }
+  return fields.length === 0 ? { kind: 'saved', record } : { kind: 'over', record, fields, was: lying, opened: over(before) }
 }
