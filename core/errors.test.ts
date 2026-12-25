@@ -83,6 +83,8 @@ describe('содержимое записей в текст ошибки не п
       'sk-ant-api03-AbCdEf-123456',
       'AIzaSyA-1234567890abcdefghijklmnopqrstuv',
       'bot123456:AAExyz_abc',
+      'AKIAIOSFAbCdEXAMPLE',
+      'gsk_AbCdefgh',
       '123456789:AAExyzabcAAExyzabcAAExyzabc',
       'eyJhbGciOi.eyJzdWIi.c2ln',
       'user:secret@example.com',
@@ -106,6 +108,22 @@ describe('содержимое записей в текст ошибки не п
     expect(cleanMessage(`Error: ${'слово '.repeat(165)} ivan.petrov@gmail.com`)).not.toContain('ivan')
   })
 
+  it('место в тексте и версия — одно короткое число; телефон и сумма за тем же словом вымараны', () => {
+    for (const message of [
+      'Error: line 3 79161234567',
+      'Error: line 79161234567',
+      'Error: line 12\n1 250 000',
+      'Error: position +7 (921) 555-12-34',
+      'Error: position 48250,50',
+      'Error: файл версии 3 48250,50',
+      'Error: версия 48250',
+      'Error: версия 25.12.1990',
+      'Error: v1.48250',
+    ]) {
+      expect(cleanMessage(message), message).not.toMatch(/7916|250|555|1990/)
+    }
+  })
+
   it('имена из кода остаются — без них ошибку не найти', () => {
     for (const message of [
       "TypeError: undefined is not an object (evaluating 'e.items[0].name')",
@@ -113,6 +131,8 @@ describe('содержимое записей в текст ошибки не п
       "NotFoundError: Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
       `TypeError: can't access property "name", x is undefined`,
       "SyntaxError: Expected ',' or '}' after property value in JSON at position 48 (line 1 column 49)",
+      'SyntaxError: Unexpected end of JSON input at position 4821 (line 12 column 4822)',
+      'Error: workbox v1.12.10, нужна версия 1.12.10',
       'Error: файл entries/2026-12.json: запись 3 без id',
       'Error: GitHub ответил 502',
       "TypeError: Cannot read properties of undefined (reading 'amount')",
@@ -217,8 +237,9 @@ describe('журнал', () => {
     const [built, ahead] = ['2026-12-20T00:00:00.000Z', '2027-12-25T10:00:00.000Z']
     const log = [error('спешили', { at: ahead, first: ahead, count: 2 }), error('вовремя'), 'мусор']
     expect(settleClock(log, NOW, built)).toEqual([error('спешили', { at: ago(0), first: ago(0), count: 2 }), error('вовремя')])
-    // Часы, наоборот, отстали: вперёд уехали не ошибки, а они сами.
-    expect(settleClock([error('вовремя')], NOW - 300 * DAY, built)).toEqual([error('вовремя', { at: built })])
+    // Часы, наоборот, отстали: вперёд уехали не ошибки, а они сами. Прижатая
+    // к сборке старше месяца вчерашняя ошибка не уехала бы никогда.
+    expect(settleClock([error('вовремя')], NOW - 300 * DAY, built)).toBeNull()
     expect(settleClock([error('вовремя')], NOW, built)).toBeNull()
     expect(settleClock(undefined, NOW, built)).toBeNull()
   })

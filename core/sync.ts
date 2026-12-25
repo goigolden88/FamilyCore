@@ -454,8 +454,9 @@ export function createSync<R extends StoreMap>(config: AppConfig<R>, db: Db<R>) 
     } catch (error) {
       // Не уехали одни ошибки — записи все на месте, красной точки это не стоит (Я-65).
       if (own > 0) throw error
-      // Токен не пускает: каждым проходом не проситься. Гонка и сеть — другое дело.
-      if (error instanceof GitHubError && [401, 403, 404].includes(error.status)) errorsRefused = Date.now()
+      // Сервер ответил отказом — нет прав, правило ветки (422), сбой у него (500):
+      // каждым проходом не проситься. Гонка и сеть — другое дело.
+      if (error instanceof GitHubError && error.status > 0 && !error.conflict) errorsRefused = Date.now()
       return settled()
     }
 
