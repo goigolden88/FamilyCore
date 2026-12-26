@@ -12,6 +12,9 @@ import { useUnsaved } from '../ui/useUnsaved.ts'
 /** Сколько строк отчёта показывать. Остальные — числом. */
 const ISSUE_LINES = 20
 
+/** Сколько кнопка молчит после пересчёта сводки, мс (Я-70). */
+const RECOUNT_PAUSE = 1000
+
 /** Разбор файла приложением: его разделы, его проверки (Я-03). */
 export type PlanImport<R extends StoreMap> = (text: string, data: StoreData<R>, context: ImportContext) => ImportPlan<R>
 
@@ -67,10 +70,11 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
     setSource((was) => ({ text: value, round: (was?.round ?? 0) + 1 }))
   }
 
-  async function applied(plan: ImportPlan<R>) {
+  /** Пока писалось, могли разобрать другой текст: его и его сводку не трогаем. */
+  async function applied(plan: ImportPlan<R>, of: { text: string; round: number }) {
     setNote(`Загружено записей: ${planTotal(plan)}`)
-    setSource(null)
-    setText('')
+    setSource((was) => (was?.round === of.round ? null : was))
+    setText((was) => (was === of.text ? '' : was))
     await onChanged()
   }
 
@@ -120,7 +124,7 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
           key={source.round}
           text={source.text}
           planImport={planImport}
-          onApplied={applied}
+          onApplied={(plan) => applied(plan, source)}
           onPlan={(plan) => {
             if (planTotal(plan) === 0 && plan.issues.length === 0) setSpent(source.text)
           }}
@@ -226,6 +230,8 @@ export function ImportSummary<R extends StoreMap>({
         setPlan(fresh)
         setRecounted(true)
         told.current?.(fresh)
+        // Второе касание двойного тапа — не согласие с новой сводкой.
+        await new Promise((resolve) => setTimeout(resolve, RECOUNT_PAUSE))
         return
       }
       for (const store of config.stores) await write(db, store, fresh.writes as Writes)
@@ -264,11 +270,6 @@ export function ImportSummary<R extends StoreMap>({
 
   return (
     <div className="form import__plan">
-      {recounted && (
-        <p role="status">
-          Пока сводка была открыта, записи изменились. Ничего не загружено: сводка пересчитана — посмотрите её ещё раз.
-        </p>
-      )}
       {total === 0 && <p>Добавлять нечего.</p>}
       {added && <p>Добавится: {added}.</p>}
       {changed && <p>Изменится: {changed}.</p>}
@@ -293,9 +294,16 @@ export function ImportSummary<R extends StoreMap>({
 
       {error && <p className="error">{error}</p>}
 
+      {/* У самых кнопок: сводка бывает длиннее экрана, а палец — здесь. */}
+      {recounted && (
+        <p role="status">
+          Ничего не загружено: пока сводка была открыта, записи изменились. Она пересчитана — посмотрите её ещё раз.
+        </p>
+      )}
+
       <div className="row row--wrap">
         <button type="button" className="btn btn--primary" disabled={total === 0 || busy} onClick={() => void apply()}>
-          Загрузить {total}
+          {busy && !recounted ? 'Загружаю…' : `Загрузить ${total}`}
         </button>
         <button type="button" className="btn" disabled={busy} onClick={onCancel}>
           Отмена
