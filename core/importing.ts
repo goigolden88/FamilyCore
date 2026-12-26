@@ -250,6 +250,24 @@ export function planTotal<R extends StoreMap>(plan: ImportPlan<R>): number {
   return Object.values(plan.writes).reduce((sum, records) => sum + (records?.length ?? 0), 0)
 }
 
+/**
+ * Скажет ли сводка об обоих планах одно и то же (Я-70). Сравнивается то, что
+ * видит человек: `id` и время у каждого разбора свои, и сами записи не сравнить.
+ */
+export function sameSummary<R extends StoreMap>(a: ImportPlan<R>, b: ImportPlan<R>): boolean {
+  const said = (plan: ImportPlan<R>) =>
+    JSON.stringify([
+      planTotal(plan),
+      countsText(plan.added),
+      countsText(plan.changed ?? []),
+      countsText(plan.removed ?? []),
+      plan.skipped,
+      (plan.notes ?? []).map((each) => [each.title, each.text]),
+      plan.issues.map((each) => [each.title, each.reason]),
+    ])
+  return said(a) === said(b)
+}
+
 /** Счёт словами для сводки: «3 позиции, 1 категория». Пусто — пустая строка. */
 export function countsText(counts: readonly Count[]): string {
   return counts.map((each) => `${each.count} ${plural(each.count, each.forms)}`).join(', ')

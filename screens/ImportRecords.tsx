@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { nowIso, today, type DateStr } from '../core/dates.ts'
 import type { StoreData } from '../core/db.ts'
 import { ulid } from '../core/id.ts'
-import { countsText, planTotal, type ImportContext, type ImportPlan, type Writes } from '../core/importing.ts'
+import { countsText, planTotal, sameSummary, type ImportContext, type ImportPlan, type Writes } from '../core/importing.ts'
 import type { StoreMap } from '../core/model.ts'
 import { useCore, type SharedDb } from '../ui/core.tsx'
 import { Fold } from '../ui/Fold.tsx'
@@ -147,6 +147,11 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
  * на них ссылаются, и прерванная посередине запись оставит категорию без
  * блоков, а не блок без категории.
  *
+ * Пока человек читает сводку, база живёт: пришёл обмен, поправлено в другой
+ * вкладке. Поэтому перед записью текст разбирается заново по свежему слепку
+ * (Я-70). Сводка та же — пишется свежий разбор; другая — показывается она, и
+ * запись ждёт второго нажатия: человек соглашался на прежние числа.
+ *
  * После записи сводка пропадает и отдаёт план в `onApplied`: что сказать
  * человеку о записанном, решает место, где она стоит.
  */
@@ -169,24 +174,33 @@ export function ImportSummary<R extends StoreMap>({
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
   const [error, setError] = useState('')
+  /** Между сводкой и нажатием база изменилась, и сводка уже другая (Я-70). */
+  const [recounted, setRecounted] = useState(false)
 
   // Разбор — по тексту, а не по каждой новой функции разбора: приложение
   // вправе передать её стрелкой прямо в разметке.
   const parse = useRef(planImport)
   parse.current = planImport
+  const wanted = useRef(text)
+  wanted.current = text
   const told = useRef(onPlan)
   told.current = onPlan
+
+  async function examine(): Promise<ImportPlan<R>> {
+    // Слепок базы приложения — той самой, чьи хранилища знает `planImport`.
+    const data = (await db.exportAll()).data as StoreData<R>
+    return parse.current(text, data, { newId: ulid, now: nowIso() })
+  }
 
   useEffect(() => {
     let stale = false
     setPlan(null)
     setError('')
     setDone(false)
+    setRecounted(false)
     void (async () => {
       try {
-        // Слепок базы приложения — той самой, чьи хранилища знает `planImport`.
-        const data = (await db.exportAll()).data as StoreData<R>
-        const next = parse.current(text, data, { newId: ulid, now: nowIso() })
+        const next = await examine()
         if (stale) return
         setPlan(next)
         told.current?.(next)
@@ -203,10 +217,20 @@ export function ImportSummary<R extends StoreMap>({
     if (!plan) return
     setBusy(true)
     setError('')
+    setRecounted(false)
     try {
-      for (const store of config.stores) await write(db, store, plan.writes as Writes)
+      const fresh = await examine()
+      // Пока разбирали, место подставило другой текст: у него своя сводка.
+      if (wanted.current !== text) return
+      if (!sameSummary(plan, fresh)) {
+        setPlan(fresh)
+        setRecounted(true)
+        told.current?.(fresh)
+        return
+      }
+      for (const store of config.stores) await write(db, store, fresh.writes as Writes)
       setDone(true)
-      await onApplied(plan)
+      await onApplied(fresh)
     } catch (failure) {
       setError(describe(failure))
     } finally {
@@ -240,6 +264,11 @@ export function ImportSummary<R extends StoreMap>({
 
   return (
     <div className="form import__plan">
+      {recounted && (
+        <p role="status">
+          Пока сводка была открыта, записи изменились. Ничего не загружено: сводка пересчитана — посмотрите её ещё раз.
+        </p>
+      )}
       {total === 0 && <p>Добавлять нечего.</p>}
       {added && <p>Добавится: {added}.</p>}
       {changed && <p>Изменится: {changed}.</p>}
