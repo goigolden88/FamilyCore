@@ -58,14 +58,41 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0')
 }
 
+/**
+ * Год — всегда четырьмя знаками (Я-69): `0202`, а не `202`. Без ведущего нуля
+ * строка — уже не дата, и следующий же шаг арифметики на ней кидает.
+ */
+function pad4(year: number): string {
+  return String(year).padStart(4, '0')
+}
+
+/**
+ * Локальная полночь дня; месяц — с единицы, лишние месяцы и дни
+ * переносятся, как у `Date`. Годы 0–99 ставятся отдельно: `new Date(26, …)` —
+ * это 1926-й.
+ */
+function localDate(y: number, m: number, d: number): Date {
+  const date = new Date(y, m - 1, d)
+  if (y >= 0 && y < 100) date.setFullYear(y, m - 1, d)
+  return date
+}
+
 /** Существует ли такой календарный день. Отсекает 31.02 и месяц 13. */
 function isRealDate(y: number, m: number, d: number): boolean {
-  const date = new Date(y, m - 1, d)
+  const date = localDate(y, m, d)
   return date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d
 }
 
+/**
+ * Первый год, который ядро признаёт датой. По `isDateStr` записи ложатся
+ * в файлы, поэтому порог не сдвигается ни вверх, ни вниз: старые записи
+ * переехали бы из файла в файл (Я-69). Арифметика ниже его умеет: до 0099
+ * доходит шаг назад от 0100 и месяц `0026-05`.
+ */
+const FIRST_YEAR = 100
+
 function compose(y: number, m: number, d: number): DateStr | null {
-  return isRealDate(y, m, d) ? `${y}-${pad2(m)}-${pad2(d)}` : null
+  return y >= FIRST_YEAR && isRealDate(y, m, d) ? `${pad4(y)}-${pad2(m)}-${pad2(d)}` : null
 }
 
 /**
@@ -112,11 +139,11 @@ function toDate(d: DateStr): Date {
   if (!m || !isRealDate(Number(m[1]), Number(m[2]), Number(m[3]))) {
     throw new Error(`Не дата: ${d}`)
   }
-  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  return localDate(Number(m[1]), Number(m[2]), Number(m[3]))
 }
 
 export function toDateStr(date: Date): DateStr {
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  return `${pad4(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
 }
 
 export function today(): DateStr {
@@ -179,7 +206,7 @@ export function parseDate(input: string): DateStr | null {
 /** `2026-09-07` → `07.09.2026` */
 export function formatDate(d: DateStr): string {
   const date = toDate(d)
-  return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${date.getFullYear()}`
+  return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${pad4(date.getFullYear())}`
 }
 
 /**
@@ -224,7 +251,7 @@ export function formatDateOrMonth(value: string): string {
 /** `2026-09-07` → `7 сентября 2026` */
 export function formatDateLong(d: DateStr): string {
   const date = toDate(d)
-  return `${date.getDate()} ${MONTHS_GENITIVE[date.getMonth()]} ${date.getFullYear()}`
+  return `${date.getDate()} ${MONTHS_GENITIVE[date.getMonth()]} ${pad4(date.getFullYear())}`
 }
 
 const WEEKDAYS = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота']
@@ -285,7 +312,13 @@ export function inPeriod(d: string, period: Period): boolean {
 /** Дни промежутка по порядку. */
 export function periodDays(period: Period): DateStr[] {
   const list: DateStr[] = []
-  for (let day = period.from; day <= period.to; day = addDays(day, 1)) list.push(day)
+  for (let day = period.from; day <= period.to; ) {
+    list.push(day)
+    const next = addDays(day, 1)
+    // `10000-01-01` как строка меньше `9999-12-31`: календарь кончился (Я-69).
+    if (next < day) break
+    day = next
+  }
   return list
 }
 
@@ -310,7 +343,7 @@ export function formatPeriod({ from, to }: Period): string {
  */
 export function lastDayOf(month: MonthStr): DateStr {
   // Нулевой день следующего месяца — последний день этого.
-  return toDateStr(new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+  return toDateStr(localDate(Number(month.slice(0, 4)), Number(month.slice(5, 7)) + 1, 0))
 }
 
 // ─── Месяцы и годы ─────────────────────────────────────────────────────────
@@ -335,8 +368,8 @@ export function monthPeriod(month: MonthStr): Period {
 /** Сдвиг на месяцы: `2026-01` и −1 → `2025-12`. */
 export function addMonths(month: MonthStr, n: number): MonthStr {
   assertMonth(month)
-  const date = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 1 + n, 1)
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}`
+  const date = localDate(Number(month.slice(0, 4)), Number(month.slice(5, 7)) + n, 1)
+  return `${pad4(date.getFullYear())}-${pad2(date.getMonth() + 1)}`
 }
 
 /** Месяцев в году. */
@@ -344,12 +377,12 @@ export const MONTHS_PER_YEAR = 12
 
 /** Месяцы года по порядку. */
 export function monthsOf(year: number): MonthStr[] {
-  return Array.from({ length: MONTHS_PER_YEAR }, (_, index) => `${year}-${pad2(index + 1)}`)
+  return Array.from({ length: MONTHS_PER_YEAR }, (_, index) => `${pad4(year)}-${pad2(index + 1)}`)
 }
 
 /** Год целиком. */
 export function yearPeriod(year: number): Period {
-  return { from: `${year}-01-01`, to: `${year}-12-31` }
+  return { from: `${pad4(year)}-01-01`, to: `${pad4(year)}-12-31` }
 }
 
 /**
@@ -360,8 +393,12 @@ export function yearPeriod(year: number): Period {
 export function weeksEndingIn(period: Period): Period[] {
   const list: Period[] = []
   // Первое воскресенье не раньше начала промежутка — конец его недели.
-  for (let sunday = weekPeriod(period.from).to; sunday <= period.to; sunday = addDays(sunday, 7)) {
+  for (let sunday = weekPeriod(period.from).to; sunday <= period.to; ) {
     list.push({ from: addDays(sunday, -6), to: sunday })
+    const next = addDays(sunday, 7)
+    // Как в `periodDays`: за 9999-м годом дат нет.
+    if (next < sunday) break
+    sunday = next
   }
   return list
 }
