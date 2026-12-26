@@ -20,7 +20,9 @@ import {
   formatPeriod,
   formatWeekday,
   inPeriod,
+  isDateOrMonth,
   isDateStr,
+  isMonthStr,
   parseDate,
   periodDays,
   plural,
@@ -29,6 +31,7 @@ import {
   today,
   weekPeriod,
   weekStart,
+  yearOf,
 } from './dates.ts'
 
 describe('parseDate', () => {
@@ -368,5 +371,111 @@ describe('месяцы и годы — Р-54 «Делу Время», Р-55 «Д
     expect(monthEndIn({ from: '2026-09-07', to: '2026-09-13' })).toBeNull()
     // 31 мая — накануне понедельника 1 июня: неделя 1–7 июня май не закрывает.
     expect(monthEndIn({ from: '2026-06-01', to: '2026-06-07' })).toBeNull()
+  })
+})
+
+describe('год — всегда четыре знака, и опечатка в нём ничего не роняет — Я-69', () => {
+  const YEARS = ['0100', '0202', '0226', '0999', '1000', '1026', '2026', '2062', '9998']
+
+  it.each(YEARS)('%s: всё, что отдаёт арифметика, — снова дата или месяц', (year) => {
+    const day = `${year}-12-01`
+    const month = `${year}-12`
+    expect(isDateStr(day)).toBe(true)
+
+    for (const step of [-366, -31, -1, 0, 1, 31, 366]) {
+      const moved = addDays(day, step)
+      // Через сотый год назад — отдельной проверкой ниже.
+      if (Number(moved.slice(0, 4)) >= 100) expect(isDateStr(moved)).toBe(true)
+      expect(moved).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      expect(addDays(moved, -step)).toBe(day)
+      expect(daysBetween(day, moved)).toBe(step)
+    }
+    for (const step of [-11, -1, 0, 1, 12]) {
+      const moved = addMonths(month, step)
+      expect(isMonthStr(moved)).toBe(true)
+      expect(addMonths(moved, -step)).toBe(month)
+    }
+
+    expect(isDateStr(weekStart(day))).toBe(true)
+    expect(periodDays(weekPeriod(day))).toHaveLength(7)
+    expect(lastDayOf(month)).toBe(`${year}-12-31`)
+    expect(monthOf(day)).toBe(month)
+    expect(periodDays(monthPeriod(month))).toHaveLength(31)
+    expect(parseDate(`1.12.${year}`)).toBe(day)
+    expect(parseDate(`${year}/12/1`)).toBe(day)
+    expect(yearOf(day)).toBe(Number(year))
+  })
+
+  it.each(YEARS)('%s: месяцы и промежуток года из числа', (year) => {
+    const months = monthsOf(Number(year))
+    expect(months[0]).toBe(`${year}-01`)
+    expect(months.every(isMonthStr)).toBe(true)
+    expect(yearPeriod(Number(year))).toEqual({ from: `${year}-01-01`, to: `${year}-12-31` })
+    expect(weeksEndingIn(yearPeriod(Number(year))).length).toBeGreaterThanOrEqual(52)
+  })
+
+  it('день из Date: год дополняется нулями', () => {
+    expect(toDateStr(new Date(202, 11, 2))).toBe('0202-12-02')
+    expect(addDays('0202-12-01', 1)).toBe('0202-12-02')
+  })
+
+  it('на экране год тоже четырьмя знаками, и подпись читается обратно', () => {
+    expect(formatDate('0202-12-01')).toBe('01.12.0202')
+    expect(parseDate(formatDate('0202-12-01'))).toBe('0202-12-01')
+    expect(formatDateLong('0202-12-01')).toBe('1 декабря 0202')
+    expect(formatPeriod(weekPeriod('0202-12-01'))).toMatch(/ 0202$/)
+    expect(formatDateOrMonth('0226-05')).toBe('май 0226')
+  })
+
+  // Год двумя цифрами в поле «месяц» — `0026-05`: это месяц, хотя дня с таким
+  // годом ядро не признаёт. `new Date(26, …)` — 1926-й.
+  it.each(['0001', '0026', '0099'])('%s: месяц считается своим годом, а не 1900-ми, и не роняет дни', (year) => {
+    expect(isMonthStr(`${year}-05`)).toBe(true)
+    expect(lastDayOf(`${year}-05`)).toBe(`${year}-05-31`)
+    expect(addMonths(`${year}-05`, 1)).toBe(`${year}-06`)
+    expect(monthPeriod(`${year}-05`)).toEqual({ from: `${year}-05-01`, to: `${year}-05-31` })
+    expect(periodDays(monthPeriod(`${year}-05`))).toHaveLength(31)
+    expect(daysBetween(lastDayOf(`${year}-05`), '2026-12-26')).toBeGreaterThan(700_000)
+    expect(addDays(`${year}-05-31`, 1)).toBe(`${year}-06-01`)
+  })
+
+  it('29 февраля 0000 и 0004 — есть, 0026 — нет: високосность своего года, а не 1900-х', () => {
+    expect(lastDayOf('0004-02')).toBe('0004-02-29')
+    expect(lastDayOf('0000-02')).toBe('0000-02-29')
+    expect(lastDayOf('0026-02')).toBe('0026-02-28')
+  })
+
+  it('шаг назад через сотый год не роняет неделю', () => {
+    expect(weekPeriod('0100-01-01')).toEqual({ from: '0099-12-28', to: '0100-01-03' })
+    expect(periodDays(weekPeriod('0100-01-01'))).toHaveLength(7)
+    expect(formatPeriod(weekPeriod('0100-01-01'))).toBe('28 декабря 0099 – 3 января 0100')
+  })
+
+  // По `isDateStr` записи ложатся в файлы: признай он 0026 — старые записи
+  // переехали бы из `undated.json`, а прежнее ядро возвращало бы их назад.
+  it('isDateStr не меняется: год до 0100 — не дата, без ведущего нуля — тоже', () => {
+    expect(isDateStr('0099-12-31')).toBe(false)
+    expect(isDateStr('0026-05-01')).toBe(false)
+    expect(isDateStr('0100-01-01')).toBe(true)
+    expect(isDateOrMonth('202-12-02')).toBe(false)
+    expect(isDateOrMonth('10000-01-01')).toBe(false)
+    expect(parseDate('01.05.0026')).toBeNull()
+  })
+
+  it('записанное прежним ядром `202-12-02` показывается как есть, а не роняет список', () => {
+    expect(formatDateLoose('202-12-02')).toBe('202-12-02')
+    expect(formatDateOrMonth('202-12')).toBe('202-12')
+    expect(yearOf('202-12-02')).toBeNull()
+    expect(inPeriod('202-12-02', yearPeriod(202))).toBe(false)
+  })
+
+  it('9999: месяц и год обходятся до последнего дня, шаг за него — не дата', () => {
+    expect(lastDayOf('9999-12')).toBe('9999-12-31')
+    expect(periodDays(monthPeriod('9999-12'))).toHaveLength(31)
+    expect(periodDays(yearPeriod(9999))).toHaveLength(365)
+    expect(weeksEndingIn(yearPeriod(9999))).toHaveLength(52)
+    expect(monthEndIn(monthPeriod('9999-12'))).toBe('9999-12')
+    // Пятизначный год в строку даты не помещается: дальше считать нечем.
+    expect(isDateStr(addDays('9999-12-31', 1))).toBe(false)
   })
 })
