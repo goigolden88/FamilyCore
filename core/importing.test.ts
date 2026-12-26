@@ -9,6 +9,7 @@ import {
   numberOf,
   planTotal,
   recordsOf,
+  sameSummary,
   type ImportSpec,
 } from './importing.ts'
 
@@ -103,6 +104,44 @@ describe('помощники разбора', () => {
     expect(plan.added).toEqual([{ count: 5, forms }])
     expect(plan.skipped).toBe(1)
     expect(planTotal(plan)).toBe(0)
+  })
+})
+
+describe('сводка перед записью — Я-70', () => {
+  const forms: [string, string, string] = ['книга', 'книги', 'книг']
+  const book = (id: string, title: string) => ({ id, updatedAt: `2026-12-26T10:00:0${id}.000Z`, title })
+  const plan = (id: string, title = 'Чума') => ({
+    writes: { books: [book(id, title)] },
+    added: [{ count: 1, forms }],
+    skipped: 2,
+    notes: [{ section: 'books', title, text: 'похожая уже есть' }],
+    issues: [{ section: 'books', title: 'Без даты', reason: 'нет addedOn' }],
+  })
+
+  it('id, время и содержание записей у разборов свои — сводка та же', () => {
+    expect(sameSummary(plan('1'), plan('2'))).toBe(true)
+    const richer = { ...plan('2'), writes: { books: [{ ...book('2', 'Чума'), author: 'Камю' }] } }
+    expect(sameSummary(plan('1'), richer)).toBe(true)
+  })
+
+  it('пустые и не названные счётчики — одно и то же', () => {
+    expect(sameSummary(plan('1'), { ...plan('1'), changed: [], removed: [] })).toBe(true)
+  })
+
+  it('другое число, слово или строка — сводка другая', () => {
+    const was = plan('1')
+    const others = [
+      { ...was, writes: {}, added: [], skipped: 3 },
+      { ...was, skipped: 3 },
+      { ...was, added: [], changed: [{ count: 1, forms }] },
+      { ...was, changed: [{ count: 1, forms }], added: [], removed: [] },
+      { ...was, removed: [{ count: 1, forms }] },
+      { ...was, notes: [] },
+      { ...was, notes: [{ section: 'books', title: 'Чума', text: 'другое' }] },
+      { ...was, issues: [] },
+      { ...was, writes: { books: [book('1', 'Чума'), book('2', 'Чума')] } },
+    ]
+    for (const other of others) expect(sameSummary(was, other)).toBe(false)
   })
 })
 

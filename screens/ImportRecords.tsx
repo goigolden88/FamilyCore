@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { nowIso, today, type DateStr } from '../core/dates.ts'
 import type { StoreData } from '../core/db.ts'
 import { ulid } from '../core/id.ts'
-import { countsText, planTotal, type ImportContext, type ImportPlan, type Writes } from '../core/importing.ts'
+import { countsText, planTotal, sameSummary, type ImportContext, type ImportPlan, type Writes } from '../core/importing.ts'
 import type { StoreMap } from '../core/model.ts'
 import { useCore, type SharedDb } from '../ui/core.tsx'
 import { Fold } from '../ui/Fold.tsx'
@@ -11,6 +11,9 @@ import { useUnsaved } from '../ui/useUnsaved.ts'
 
 /** Сколько строк отчёта показывать. Остальные — числом. */
 const ISSUE_LINES = 20
+
+/** Сколько кнопка молчит после пересчёта сводки, мс (Я-70). */
+const RECOUNT_PAUSE = 1000
 
 /** Разбор файла приложением: его разделы, его проверки (Я-03). */
 export type PlanImport<R extends StoreMap> = (text: string, data: StoreData<R>, context: ImportContext) => ImportPlan<R>
@@ -67,10 +70,11 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
     setSource((was) => ({ text: value, round: (was?.round ?? 0) + 1 }))
   }
 
-  async function applied(plan: ImportPlan<R>) {
+  /** Пока писалось, могли разобрать другой текст: его и его сводку не трогаем. */
+  async function applied(plan: ImportPlan<R>, of: { text: string; round: number }) {
     setNote(`Загружено записей: ${planTotal(plan)}`)
-    setSource(null)
-    setText('')
+    setSource((was) => (was?.round === of.round ? null : was))
+    setText((was) => (was === of.text ? '' : was))
     await onChanged()
   }
 
@@ -120,7 +124,7 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
           key={source.round}
           text={source.text}
           planImport={planImport}
-          onApplied={applied}
+          onApplied={(plan) => applied(plan, source)}
           onPlan={(plan) => {
             if (planTotal(plan) === 0 && plan.issues.length === 0) setSpent(source.text)
           }}
@@ -147,6 +151,11 @@ function ImportForm<R extends StoreMap>({ planImport, importPrompt, intro, onCha
  * на них ссылаются, и прерванная посередине запись оставит категорию без
  * блоков, а не блок без категории.
  *
+ * Пока человек читает сводку, база живёт: пришёл обмен, поправлено в другой
+ * вкладке. Поэтому перед записью текст разбирается заново по свежему слепку
+ * (Я-70). Сводка та же — пишется свежий разбор; другая — показывается она, и
+ * запись ждёт второго нажатия: человек соглашался на прежние числа.
+ *
  * После записи сводка пропадает и отдаёт план в `onApplied`: что сказать
  * человеку о записанном, решает место, где она стоит.
  */
@@ -169,24 +178,33 @@ export function ImportSummary<R extends StoreMap>({
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
   const [error, setError] = useState('')
+  /** Между сводкой и нажатием база изменилась, и сводка уже другая (Я-70). */
+  const [recounted, setRecounted] = useState(false)
 
   // Разбор — по тексту, а не по каждой новой функции разбора: приложение
   // вправе передать её стрелкой прямо в разметке.
   const parse = useRef(planImport)
   parse.current = planImport
+  const wanted = useRef(text)
+  wanted.current = text
   const told = useRef(onPlan)
   told.current = onPlan
+
+  async function examine(): Promise<ImportPlan<R>> {
+    // Слепок базы приложения — той самой, чьи хранилища знает `planImport`.
+    const data = (await db.exportAll()).data as StoreData<R>
+    return parse.current(text, data, { newId: ulid, now: nowIso() })
+  }
 
   useEffect(() => {
     let stale = false
     setPlan(null)
     setError('')
     setDone(false)
+    setRecounted(false)
     void (async () => {
       try {
-        // Слепок базы приложения — той самой, чьи хранилища знает `planImport`.
-        const data = (await db.exportAll()).data as StoreData<R>
-        const next = parse.current(text, data, { newId: ulid, now: nowIso() })
+        const next = await examine()
         if (stale) return
         setPlan(next)
         told.current?.(next)
@@ -203,10 +221,22 @@ export function ImportSummary<R extends StoreMap>({
     if (!plan) return
     setBusy(true)
     setError('')
+    setRecounted(false)
     try {
-      for (const store of config.stores) await write(db, store, plan.writes as Writes)
+      const fresh = await examine()
+      // Пока разбирали, место подставило другой текст: у него своя сводка.
+      if (wanted.current !== text) return
+      if (!sameSummary(plan, fresh)) {
+        setPlan(fresh)
+        setRecounted(true)
+        told.current?.(fresh)
+        // Второе касание двойного тапа — не согласие с новой сводкой.
+        await new Promise((resolve) => setTimeout(resolve, RECOUNT_PAUSE))
+        return
+      }
+      for (const store of config.stores) await write(db, store, fresh.writes as Writes)
       setDone(true)
-      await onApplied(plan)
+      await onApplied(fresh)
     } catch (failure) {
       setError(describe(failure))
     } finally {
@@ -264,9 +294,16 @@ export function ImportSummary<R extends StoreMap>({
 
       {error && <p className="error">{error}</p>}
 
+      {/* У самых кнопок: сводка бывает длиннее экрана, а палец — здесь. */}
+      {recounted && (
+        <p role="status">
+          Ничего не загружено: пока сводка была открыта, записи изменились. Она пересчитана — посмотрите её ещё раз.
+        </p>
+      )}
+
       <div className="row row--wrap">
         <button type="button" className="btn btn--primary" disabled={total === 0 || busy} onClick={() => void apply()}>
-          Загрузить {total}
+          {busy && !recounted ? 'Загружаю…' : `Загрузить ${total}`}
         </button>
         <button type="button" className="btn" disabled={busy} onClick={onCancel}>
           Отмена
