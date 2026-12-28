@@ -573,6 +573,19 @@ a.chart__col:focus-visible .chart__label {
   font-size: 14px;
 }
 
+/* 320 px: «понедельник, 28 сентября» рядом с названием не помещается и ушёл бы
+   вниз (Я-61). Слово прячется, вместо него — «пн» из `data-short`. */
+@media (max-width: 340px) {
+  .topbar__weekday {
+    font-size: 0;
+  }
+
+  .topbar__weekday::after {
+    content: attr(data-short);
+    font-size: 14px;
+  }
+}
+
 .topbar__tools {
   display: flex;
   flex: none;

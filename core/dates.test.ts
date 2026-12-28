@@ -19,6 +19,7 @@ import {
   formatMonth,
   formatPeriod,
   formatWeekday,
+  formatWeekdayShort,
   inPeriod,
   isDateOrMonth,
   isDateStr,
@@ -155,6 +156,16 @@ describe('formatWeekday', () => {
   it('день недели словом, без года', () => {
     expect(formatWeekday('2026-12-22')).toBe('вторник, 22 декабря')
     expect(formatWeekday('2027-01-03')).toBe('воскресенье, 3 января')
+  })
+})
+
+describe('formatWeekdayShort', () => {
+  it('тот же день, что и словом: неделя подряд', () => {
+    const week = ['2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03']
+    expect(week.map(formatWeekdayShort)).toEqual(['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'])
+    expect(week.map((day) => formatWeekday(day).split(',')[0])).toEqual([
+      'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье',
+    ])
   })
 })
 

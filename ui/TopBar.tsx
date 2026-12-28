@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { formatWeekday, type DateStr } from '../core/dates.ts'
+import { formatWeekday, formatWeekdayShort, type DateStr } from '../core/dates.ts'
 import { syncDot } from './syncDot.ts'
 import { useSyncStatus } from './useSync.ts'
 
@@ -52,11 +52,19 @@ export function TopBar({
     }
   }, [open])
 
+  // На узком телефоне день недели — коротко, стилями: текст строки тот же.
+  const [weekday, date] = formatWeekday(day).split(', ')
+
   return (
     <header className="topbar">
       <div className="topbar__title">
         <h1>{title}</h1>
-        <span className="muted">{formatWeekday(day)}</span>
+        <span className="muted">
+          <span className="topbar__weekday" data-short={formatWeekdayShort(day)}>
+            {weekday}
+          </span>
+          , {date}
+        </span>
       </div>
       <div className="topbar__tools">
         {children}

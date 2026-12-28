@@ -262,6 +262,13 @@ export function formatWeekday(d: DateStr): string {
   return `${WEEKDAYS[date.getDay()]}, ${date.getDate()} ${MONTHS_GENITIVE[date.getMonth()]}`
 }
 
+const WEEKDAYS_SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
+
+/** `2026-12-22` → `вт`: день недели там, где слово целиком не помещается. */
+export function formatWeekdayShort(d: DateStr): string {
+  return WEEKDAYS_SHORT[toDate(d).getDay()] ?? ''
+}
+
 /**
  * Сколько дней от `from` до `to`. Отрицательное — `to` раньше.
  *
