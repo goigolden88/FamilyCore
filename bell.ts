@@ -131,8 +131,6 @@ const GRACE = 2 * HOUR
 const SPREAD = HOUR
 /** Дольше важный момент не ждёт (столько же — у сервера). */
 const LIFE = 48 * HOUR
-/** Часы телефона могут отставать от сервера. */
-const EARLY = 2 * 60_000
 /** Свежее с сервера ждать не дольше: браузер даёт работнику немного времени. */
 const REFRESH_LIMIT = 8_000
 /** Правки идут пачкой — план пересчитывается после последней. */
@@ -489,8 +487,13 @@ export function createBell(
     for (const { key, day } of marks) {
       if (((await settings.get<string>(key)) ?? '') < day) await settings.set(key, day)
     }
-    // Один пуш снимает на сервере всё наступившее (Р-09 «Звонка»).
-    const due = (await readPlan()).alarms.filter((alarm) => alarm.at <= at + EARLY)
+    // Один пуш снимает на сервере всё наступившее (Р-09 «Звонка»), а по теме
+    // клиент отдаёт только последний будильник: ранние она уже назвала.
+    // Ненаступившее остаётся в плане, хоть бы до него минута (Я-72): о нём ещё
+    // не сказано. Отстали часы телефона — клиент отдаёт его сам, в `alarms`.
+    const due = (await readPlan()).alarms.filter(
+      (alarm) => alarm.at <= at || alarms.some(({ topic, at: told }) => topic === alarm.topic && alarm.at <= told),
+    )
     await markRung([...alarms, ...due].map(({ id }) => id), at)
     await settings.set(BELL_KEYS.missed, false)
     await record({ at: now.toISOString(), result: shown === 'idle' ? 'nothing' : 'shown', bell: 'rang' })

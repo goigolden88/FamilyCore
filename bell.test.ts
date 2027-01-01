@@ -367,6 +367,66 @@ describe('звонок пришёл', () => {
   })
 })
 
+// Отзвонившим считается сказанное: соседний звонок через минуту своего ещё не сказал (Я-72).
+describe('два звонка почти рядом', () => {
+  const MOMENT = `t3:${DAY}`
+  const ids = (alarms: readonly BellAlarm[]) => alarms.filter(({ id }) => id.endsWith(DAY)).map(({ id }) => id)
+  /** Что из плана отдаст клиент «Звонка»: наступившее, а нет его — то, до чего отстали часы телефона. */
+  const picked = (alarms: readonly BellAlarm[]) => {
+    const now = Date.now()
+    const due = alarms.filter((alarm) => alarm.at <= now)
+    return due.length > 0 ? due : alarms.filter((alarm) => alarm.at <= now + 2 * 60_000)
+  }
+
+  it.each([
+    ['вечернее раньше дела', 1, ['День пуст'], ['Пора: t3']],
+    ['дело раньше вечернего', -1, ['Пора: t3'], ['День пуст']],
+  ])('%s на минуту — приходят оба, каждое один раз', async (_name, minute, first, second) => {
+    const { bell, world, ring, last } = app()
+    world.moments = [{ topic: 't3', at: at(20, minute) }]
+    await bell.replan()
+    expect(ids(last())).toHaveLength(2)
+    const shown = async () => (await ring(...picked(last()))).map((notice) => notice?.title)
+
+    vi.setSystemTime(at(20, Math.min(0, minute)))
+    expect(await shown()).toEqual(first)
+    expect(ids(last())).toHaveLength(1)
+    vi.setSystemTime(at(20, Math.max(0, minute)))
+    expect(await shown()).toEqual(second)
+    expect(ids(last())).toEqual([])
+  })
+
+  it('часы телефона отстают — клиент отдаёт оба сразу, второй раз не звонит ни один', async () => {
+    const { bell, world, ring, last } = app()
+    world.moments = [{ topic: 't3', at: at(20, 1) }]
+    await bell.replan()
+    vi.setSystemTime(at(19, 59))
+    expect(await ring(...picked(last()))).toHaveLength(2)
+    expect(ids(last())).toEqual([])
+  })
+
+  it('наступило оба, а отдан один — второй тоже снят: сервер его уже не пришлёт', async () => {
+    const { bell, world, ring, last } = app()
+    world.moments = [{ topic: 't3', at: at(20, 1) }]
+    await bell.replan()
+    vi.setSystemTime(at(20, 1))
+    await ring(...last().filter(({ id }) => id === MOMENT))
+    expect(ids(last())).toEqual([])
+  })
+
+  it('у одной темы звонки через полночь, часы отстают: отдан поздний — ранний не повторяется', async () => {
+    const { bell, world, ring, last } = app()
+    world.moments = [
+      { topic: 't3', at: at(23, 59) },
+      { topic: 't3', at: at(0, 0, 24) },
+    ]
+    await bell.replan()
+    vi.setSystemTime(at(23, 58))
+    await ring(...last().filter(({ id }) => id === 't3:2026-12-24'))
+    expect(last().filter(({ topic }) => topic === 't3')).toEqual([])
+  })
+})
+
 describe('звонок не за сегодня', () => {
   const night = dayAlarm(21)
 
